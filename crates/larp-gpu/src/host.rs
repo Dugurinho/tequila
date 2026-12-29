@@ -3303,6 +3303,7 @@ fn create(usage: HostUse) -> Result<Host, DeviceFailure> {
         larp_shader::emit::set_host_wine(on_wine());
         larp_shader::emit::set_host_rdna2(rdna2);
         let rx_9000 = larp_shader::emit::set_host_rx_9000(desc.VendorId, desc.DeviceId);
+        crate::rt::tell_translator(&device);
         if amd {
             crate::pipeline::set_glass_safe_device(desc.DeviceId);
         }

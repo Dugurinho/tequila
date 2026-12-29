@@ -876,6 +876,11 @@ impl Replacements {
             return None;
         }
         let base = self.files.get(&key)?;
+        // Written with inline ray queries, which this card refuses (`crate::rt::tell_translator`):
+        // the translation without them is used.
+        if (base.heap || !base.views.is_empty()) && larp_shader::emit::ray_query_stub() {
+            return None;
+        }
         if base.uses_promoted_bindings() && !larp_shader::emit::promote_bindings_enabled() {
             return None;
         }

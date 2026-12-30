@@ -316,7 +316,7 @@ fn category_of_key(key: &str) -> Option<usize> {
         "advanced_lighting" | "light_estimate" | "light_estimate_intensity" | "light_estimate_probes" | "light_estimate_stability"
         | "light_estimate_lamps" | "reflection_estimate" | "reflection_estimate_intensity"
         | "reflection_estimate_indoors" | "reflection_estimate_outdoors" | "reflection_estimate_fill"
-        | "reflection_estimate_glass" | "reflection_estimate_misses" | "reflection_estimate_sky"
+        | "reflection_estimate_glass" | "reflection_estimate_glass_sky" | "reflection_estimate_misses" | "reflection_estimate_sky"
         | "light_limit_smoke" | "light_limit_fog" | "light_limit_dark_rooms" | "sun_shadow_layers" => LIGHT_PAGE,
         // Camera & World
         "first_person" | "first_person_fov" | "draw_scale" | "crowd_density" | "traffic_density"
@@ -2284,7 +2284,7 @@ mod tests {
             larp_game::settings::SETTINGS.iter().filter(|s| matches!(s.target, Target::Estimate(_))).map(|s| s.key).collect();
         let light = keys(LIGHT_PAGE);
         assert_eq!(light, estimates);
-        assert_eq!(light.len(), 18);
+        assert_eq!(light.len(), 19);
     }
 
     fn visual_controls_fit_beside_their_saved_settings() {
@@ -3299,7 +3299,7 @@ mod tests {
         }
         let now = || (larp_gpu::estimate::chosen(), sun_shadow_layers());
         let usual = now();
-        assert_eq!(usual, ([1.0, 1.0, 1.0, 0.5, 3.0, 1.0, 1.0, 0.0, 1.0, 1.0, 1.0, 1.0, 5.0, 5.0, 1.0], true));
+        assert_eq!(usual, ([1.0, 1.0, 1.0, 0.5, 3.0, 1.0, 1.0, 0.0, 1.0, 1.0, 1.0, 1.0, 1.0, 5.0, 5.0, 1.0], true));
         for entry in on_page(&s, LIGHT_PAGE) {
             let Entry::Saved(i) = entry else { panic!("{entry:?}") };
             let def = s.opts[i].def;
@@ -3347,7 +3347,7 @@ mod tests {
         assert!(larp_gpu::estimate::nothing_runs());
         change(&mut s, all, Some(1));
         let (chosen, layers) = now();
-        assert_eq!((chosen[0], chosen[1], chosen[12], layers), (1.0, 0.8, 2.0, true));
+        assert_eq!((chosen[0], chosen[1], chosen[13], layers), (1.0, 0.8, 2.0, true));
         change(&mut s, share, None);
         change(&mut s, smoke, None);
         change(&mut s, all, None);

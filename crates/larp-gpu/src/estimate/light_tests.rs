@@ -13,7 +13,7 @@ impl Camera {
 }
 /// As Darner has it.
 const PLAIN: Wanted = Wanted {
-    share: 1.0, probes: true, keep_new: 0.5, lamp_most: 3.0, reflections: 1.0, own_colour: 0.0, indoors: true, outdoors: true, fill: true, glass: true,
+    share: 1.0, probes: true, keep_new: 0.5, lamp_most: 3.0, reflections: 1.0, own_colour: 0.0, indoors: true, outdoors: true, fill: true, glass: true, glass_sky: 1.0,
     remembers: true, smoke: 1.0, fog: 1.0, dark_rooms: false,
 };
 
@@ -606,6 +606,40 @@ fn reflections_go_by_what_is_indoors() {
                 assert!(luminance(now) < 0.5 * luminance(WAS), "the sky is in a room's reflections still: {now:?}");
             } else {
                 assert!((0..3).all(|c| (now[c] - WAS[c]).abs() < 0.02), "{now:?} is not as it was");
+            }
+        }
+    }
+    assert!(bench.gpu.complaints().is_empty(), "{:?}", bench.gpu.complaints());
+}
+
+/// Of the sky in glass outdoors only the share chosen stays, with either pass; rooms and what the screen showed keep all theirs.
+#[test]
+fn glass_outdoors_keeps_its_share_of_the_sky() {
+    let Some(bench) = Bench::new() else { return };
+    let ahead = camera(EYE, 0.0);
+    bench.frames(&ahead, &picture(&ahead, [W, H]), 12, true);
+    let small = picture(&ahead, [W / 2, H / 2]);
+    let room = |i: usize| (i as u32 % (W / 2)) < W / 4;
+    let clear = |i: usize| (i as u32 % (W / 2)).abs_diff(W / 4) > 8;
+    let on_screen = |i: usize| (i as u32 / (W / 2)) < H / 8;
+    const WAS: V3 = [6.0, 7.0, 9.0];
+    let sky: u64 = WAS.iter().enumerate().map(|(c, v)| u64::from(half(*v)) << (16 * c)).sum();
+    for part in [Part::Reflect, Part::Bound] {
+        for glass_sky in [1.0, 0.4, 0.0] {
+            let wanted = Wanted { outdoors: false, own_colour: 1.0, glass_sky, ..PLAIN };
+            bench.put(RAY, |i| {
+                (oct24(small[i].facing) | if on_screen(i) { 0x4000_0000 } else { 0x8000_0000 } | u32::from(room(i)) << 28).into()
+            });
+            bench.put(MIRRORED, |_| sky);
+            let given = Given { wanted, rays: true, ..Given::new([1.0, 0.0], [W, H], PLAIN) };
+            bench.run(MIRRORED, [DEPTH, RAY], given, &[(part, [W.div_ceil(16), H.div_ceil(16), 1])]);
+            for (i, now) in bench.got(MIRRORED).into_iter().enumerate().filter(|(i, _)| clear(*i)) {
+                let stays = if on_screen(i) { 1.0 } else { glass_sky };
+                if on_screen(i) || !room(i) {
+                    assert!((0..3).all(|c| (now[c] - WAS[c] * stays).abs() < 0.03), "{part:?} at {glass_sky}: {now:?}");
+                } else {
+                    assert!(luminance(now) < 0.5 * luminance(WAS), "{part:?}: the sky is in a room's glass still: {now:?}");
+                }
             }
         }
     }

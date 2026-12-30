@@ -33,7 +33,7 @@ fn programs_have_their_places() {
 #[test]
 fn the_player_s_choices_count_at_once() {
     let first = Wanted::now();
-    assert_eq!((first.share, first.reflections, first.own_colour), (1.0, 1.0, 1.0));
+    assert_eq!((first.share, first.reflections, first.own_colour, first.glass_sky), (1.0, 1.0, 1.0, 1.0));
     assert!(first.probes && first.indoors && !first.outdoors && first.fill && first.glass && first.remembers && first.dark_rooms);
     assert_eq!((first.keep_new, first.lamp_most, first.smoke, first.fog), (0.5, 3.0, 5.0, 5.0));
     assert_eq!(first.how(), 1 | 4 | 16);
@@ -47,6 +47,12 @@ fn the_player_s_choices_count_at_once() {
     set(Choice::Lamps, 0.0);
     set(Choice::Smoke, 99.0);
     set(Choice::Fog, f64::NAN);
+    set(Choice::GlassSky, 0.0);
+    assert_eq!(Wanted::now().how() >> 8, 255);
+    set(Choice::GlassSky, 0.8);
+    assert_eq!(Wanted::now().how() >> 8, 51);
+    set(Choice::GlassSky, 7.0);
+    assert_eq!(Wanted::now().how() >> 8, 0);
     let now = Wanted::now();
     assert!(now.share == 0.0 && !now.probes && now.outdoors && now.lamp_most == 1.0 && now.smoke == 16.0 && now.fog == 5.0);
     assert!((now.keep_new - 0.2).abs() < 1e-6);

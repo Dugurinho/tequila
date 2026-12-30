@@ -196,6 +196,8 @@ struct Choices {
     outdoors: AtomicBool,
     fill: AtomicBool,
     glass: AtomicBool,
+    /// The share of the sky kept in glass outdoors.
+    glass_sky: AtomicU32,
     remembers: AtomicBool,
     smoke: AtomicU32,
     fog: AtomicU32,
@@ -214,6 +216,7 @@ static CHOICES: Choices = Choices {
     outdoors: AtomicBool::new(false),
     fill: AtomicBool::new(true),
     glass: AtomicBool::new(true),
+    glass_sky: AtomicU32::new(1f32.to_bits()),
     remembers: AtomicBool::new(true),
     smoke: AtomicU32::new(5f32.to_bits()),
     fog: AtomicU32::new(5f32.to_bits()),
@@ -242,6 +245,8 @@ pub enum Choice {
     Fill,
     /// Glass and what else is seen through.
     Glass,
+    /// How much of the sky stays in glass outdoors: 1 as the title has it, 0 none.
+    GlassSky,
     /// Rays that miss get what was last seen where they go.
     Remembers,
     /// How much of the title's own colour is kept in reflections: 1 only darkens.
@@ -263,6 +268,7 @@ pub fn set(what: Choice, value: f64) {
         Choice::Lamps => (&c.lamp_most, 100.0),
         Choice::Reflections => (&c.reflections, 1.0),
         Choice::OwnColour => (&c.own_colour, 1.0),
+        Choice::GlassSky => (&c.glass_sky, 1.0),
         Choice::Smoke => (&c.smoke, 16.0),
         Choice::Fog => (&c.fog, 16.0),
         Choice::All | Choice::Probes | Choice::Indoors | Choice::Outdoors | Choice::Fill | Choice::Glass | Choice::Remembers | Choice::DarkRooms => {
@@ -308,12 +314,12 @@ pub fn nothing_runs() -> bool {
 
 /// Every choice as it counts now, in the order of [`Choice`].
 #[doc(hidden)]
-pub fn chosen() -> [f32; 15] {
+pub fn chosen() -> [f32; 16] {
     let on = |v: bool| if v { 1.0 } else { 0.0 };
     let w = Wanted::now();
     [
         on(self::on()), w.share, on(w.probes), 1.0 - w.keep_new, w.lamp_most, w.reflections, on(w.indoors), on(w.outdoors), on(w.fill),
-        on(w.glass), on(w.remembers), w.own_colour, w.smoke, w.fog, on(w.dark_rooms),
+        on(w.glass), w.glass_sky, on(w.remembers), w.own_colour, w.smoke, w.fog, on(w.dark_rooms),
     ]
 }
 
@@ -335,6 +341,7 @@ pub(crate) struct Wanted {
     pub(crate) outdoors: bool,
     pub(crate) fill: bool,
     pub(crate) glass: bool,
+    pub(crate) glass_sky: f32,
     pub(crate) remembers: bool,
     pub(crate) smoke: f32,
     pub(crate) fog: f32,
@@ -359,6 +366,7 @@ impl Wanted {
             outdoors: c.outdoors.load(Relaxed),
             fill: c.fill.load(Relaxed),
             glass: c.glass.load(Relaxed),
+            glass_sky: of(&c.glass_sky),
             remembers: c.remembers.load(Relaxed),
             smoke: share(&c.smoke),
             fog: share(&c.fog),
@@ -391,10 +399,11 @@ impl Wanted {
         }
     }
 
-    /// The shader's switches (`how`) for reflections and the air.
+    /// The shader's switches (`how`) for reflections and the air, and in the second byte how much of the sky goes from glass outdoors.
     fn how(&self) -> u32 {
         let bit = |on: bool, bit: u32| if on { bit } else { 0 };
         bit(self.indoors, 1) | bit(self.outdoors, 2) | bit(self.remembers, 4) | bit(shows(), 8) | bit(self.dark_rooms, 16)
+            | ((1.0 - self.glass_sky) * 255.0).round() as u32 * 256
     }
 }
 

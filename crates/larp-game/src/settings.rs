@@ -242,6 +242,8 @@ pub enum EstimateOption {
     /// The light around where the scene's depth is not to be had.
     Fill,
     Glass,
+    /// How much of the sky stays in glass outdoors: 1 as the title has it.
+    GlassSky,
     /// Rays that miss get what was last seen where they go.
     Misses,
     /// How much of the title's own colour is kept: 1 only darkens.
@@ -261,6 +263,7 @@ impl EstimateOption {
         match self {
             EstimateOption::LightIntensity | EstimateOption::ReflectionsIntensity | EstimateOption::OwnColour => "1.0",
             EstimateOption::Steady => "50%",
+            EstimateOption::GlassSky => "100%",
             EstimateOption::Lamps => "3x",
             EstimateOption::Smoke | EstimateOption::Fog => "5x",
             EstimateOption::Outdoors => "off",
@@ -1640,6 +1643,16 @@ pub const SETTINGS: &[Setting] = &[
         env: None,
     },
     Setting {
+        key: "reflection_estimate_glass_sky",
+        page: Page::Picture,
+        label: "Reflections: sky, street glass",
+        about: "How much of the sky glass outdoors mirrors, as car windows do. Less leaves it darker and clearer. Default: 100%.",
+        target: Target::Estimate(EstimateOption::GlassSky),
+        choices: TitleChoices::Fixed(&[c("0%", 0.0), c("15%", 0.15), c("25%", 0.25), c("35%", 0.35), c("50%", 0.5), c("75%", 0.75), c("100%", 1.0)]),
+        when: When::Now,
+        env: None,
+    },
+    Setting {
         key: "reflection_estimate_misses",
         page: Page::Picture,
         label: "Reflections: rays that miss",
@@ -2218,7 +2231,7 @@ mod tests {
     #[test]
     fn the_estimates_are_on_when_nothing_is_chosen() {
         let ours: Vec<&Setting> = SETTINGS.iter().filter(|s| matches!(s.target, Target::Estimate(_))).collect();
-        assert_eq!(ours.len(), 18);
+        assert_eq!(ours.len(), 19);
         assert_eq!(ours[0].key, "advanced_lighting");
         for s in ours {
             let usual = s.target.layer_default().unwrap();

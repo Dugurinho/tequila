@@ -71,6 +71,8 @@ impl State {
         if role == Role::Misses && (layer > estimate::SEEN_THROUGH || layer == estimate::SEEN_THROUGH && !wanted.glass) {
             return false;
         }
+        // (Only glass has a share of the sky of its own.)
+        let wanted = &Wanted { glass_sky: if layer == estimate::SEEN_THROUGH { wanted.glass_sky } else { 1.0 }, ..*wanted };
         let image = match self.picture(stage, role, estimate::written(role, wanted.probes)) {
             Ok(image) => image,
             Err(what) => {

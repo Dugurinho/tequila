@@ -603,6 +603,13 @@ float applied(int2 p, int2 size) {
     float outside = outside_rooms(p, size);
     return (how & INDOORS ? 1.0 - outside : 0.0) + (how & OUTDOORS ? outside : 0.0);
 }
+// How much stays of what a texel reflects: all of it, but for glass outdoors as little as the player wants where nothing on the screen was found
+// (`how`'s second byte: how much goes). Without traced rays such glass shows the open sky where the street across it would be.
+float sky_kept(int2 p, int2 size) {
+    uint goes = (how >> 8) & 255;
+    if (goes == 0 || !(has & 2) || rays.Load(int3(p, 0)) >> 30 == 1) return 1.0;
+    return 1.0 - goes / 255.0 * outside_rooms(p, size);
+}
 // Paints the title's word over a texel; whether it did.
 bool shown(int2 p, int2 size) {
     if (!(how & SHOWS) || !(has & 2)) return false;
@@ -633,8 +640,11 @@ void reflect_light(uint3 at : SV_DispatchThreadID) {
     if (at.x >= w || at.y >= h) return;
     if (cells[CELLS].a == 0.0 || points[POINTS_READY].x == 0.0) return;
     if (shown(at.xy, int2(w, h))) return;
-    float share = applied(at.xy, int2(w, h));
-    if (share <= 0.0) return;
+    float share = applied(at.xy, int2(w, h)), stays = sky_kept(at.xy, int2(w, h));
+    if (share <= 0.0) {
+        if (stays < 1.0) reflected[at.xy] = max(reflected[at.xy], 0.0) * stays;
+        return;
+    }
     float2 size = float2(width, height);
     int2 p = int2((float2(at.xy) + 0.5) * size / float2(w, h));
     float3 c = seen(p, size);
@@ -690,7 +700,7 @@ void reflect_light(uint3 at : SV_DispatchThreadID) {
     was = any(isnan(was)) || any(isinf(was)) ? 0.0 : max(was, 0.0);
     float3 open = was;
     was *= min(1.0, dot(found, LUMA) / max(dot(was, LUMA), 1e-6));
-    reflected[at.xy] = lerp(open, lerp(lerp(found, was, other), open, sky), share);
+    reflected[at.xy] = lerp(open, lerp(lerp(found, was, other), open, sky), share) * stays;
 }
 
 // The same image where the scene's depth was not among the program's tables
@@ -706,8 +716,12 @@ void bound_light(uint3 at : SV_DispatchThreadID) {
     if (at.x >= w || at.y >= h) return;
     float4 room = cells[CELLS];
     if (room.a == 0.0 || shown(at.xy, int2(w, h))) return;
-    float share = applied(at.xy, int2(w, h));
-    if (share <= 0.0 || (has & 2 && rays.Load(int3(at.xy, 0)) >> 30 == 1)) return;
+    float share = applied(at.xy, int2(w, h)), stays = sky_kept(at.xy, int2(w, h));
+    if (has & 2 && rays.Load(int3(at.xy, 0)) >> 30 == 1) return;
+    if (share <= 0.0) {
+        if (stays < 1.0) reflected[at.xy] = max(reflected[at.xy], 0.0) * stays;
+        return;
+    }
     float3 found = room.rgb;
     if (points[POINTS_READY].x > 0.0) {
         uint2 q = min(uint2((float2(at.xy) + 0.5) / float2(w, h) * float2(PX, PY)), uint2(PX - 1, PY - 1));
@@ -721,7 +735,7 @@ void bound_light(uint3 at : SV_DispatchThreadID) {
     was = any(isnan(was)) || any(isinf(was)) ? 0.0 : max(was, 0.0);
     float3 open = was;
     was *= min(1.0, dot(found, LUMA) / max(dot(was, LUMA), 1e-6));
-    reflected[at.xy] = lerp(open, lerp(found, was, other), share);
+    reflected[at.xy] = lerp(open, lerp(found, was, other), share) * stays;
 }
 
 RWTexture2D<uint> light : register(u0);

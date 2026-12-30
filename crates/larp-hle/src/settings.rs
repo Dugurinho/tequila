@@ -599,6 +599,7 @@ fn estimate(of: EstimateOption, value: Option<f64>) {
         EstimateOption::Outdoors => set(Choice::Outdoors, value),
         EstimateOption::Fill => set(Choice::Fill, value),
         EstimateOption::Glass => set(Choice::Glass, value),
+        EstimateOption::GlassSky => set(Choice::GlassSky, value),
         EstimateOption::Misses => set(Choice::Remembers, value),
         EstimateOption::OwnColour => set(Choice::OwnColour, value),
         EstimateOption::Smoke => set(Choice::Smoke, value),

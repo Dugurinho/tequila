@@ -2557,8 +2557,6 @@ mod tests {
         }
     }
 
-    /// The turn limit is one `ja rel32` made nops of the same length: the way
-    /// of a slow turn, with nothing else in the function moved.
     /// The way without the profile's own number is taken always, and goes where it went.
     #[test]
     fn the_sun_shadow_layers_jne_becomes_a_jmp_to_the_same_place() {
@@ -2568,6 +2566,8 @@ mod tests {
         assert!(known.next().is_none());
     }
 
+    /// The turn limit is one `ja rel32` made nops of the same length: the way
+    /// of a slow turn, with nothing else in the function moved.
     #[test]
     fn the_turn_limit_is_a_ja_made_nops_of_its_length() {
         for h in HOOKS {

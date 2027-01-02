@@ -594,6 +594,11 @@ impl Setting {
         false
     }
 
+    /// Whether only Classic has the option: Native answers the rays nothing looks for in its own way
+    /// (`native/crates/tequila-pc/src/render/estimate.rs`), with options of its own.
+    pub const fn classic_only(&self) -> bool {
+        matches!(self.target, Target::Estimate(_))
+    }
 
     /// Whether the option is given at the launch alone, by its environment
     /// variable: the output size, which the launcher passes through

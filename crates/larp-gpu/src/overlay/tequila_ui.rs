@@ -108,7 +108,11 @@ impl TelemetrySnapshot {
             })
             .or_else(|| crate::dlss::output_size().map(|(ow, oh)| short_res(ow, oh)));
 
-        let upscaler_badge = crate::dlss::active_preset().map(|preset| format!("DLSS · {preset}"));
+        let upscaler_badge = if crate::dlss::upscaler() == crate::dlss::ANR {
+            Some("ANR".to_owned())
+        } else {
+            crate::dlss::active_preset().map(|preset| format!("DLSS · {preset}"))
+        };
 
         let fg_badge = fg_badge(
             crate::xefg::badge(),
@@ -507,6 +511,11 @@ fn classify_row_control(val_text: &str, val_tone: Tone, when_text: &str) -> RowC
     }
 }
 
+/// The key that the last of the hints says hides the menu: F10 unless the player has another one for it.
+fn hide_key(raw: &str) -> &str {
+    raw.rsplit("  ").next().and_then(|last| last.trim().strip_suffix(" hide")).unwrap_or("F10")
+}
+
 fn parse_hints(raw: &str) -> Vec<HintItem> {
     let tr = super::tr;
     let lower = raw.to_ascii_lowercase();
@@ -555,7 +564,7 @@ fn parse_hints(raw: &str) -> Vec<HintItem> {
             HintItem { key: "L/R / LB·RB".into(), action: tr("menu.f10.hint.tab", "Tab").into() },
             HintItem { key: "Enter / A".into(), action: tr("menu.f10.hint.filter_refresh", "Filter / Refresh").into() },
             HintItem { key: "Esc / B".into(), action: tr("menu.f10.hint.close", "Close").into() },
-            HintItem { key: "F10".into(), action: tr("menu.f10.hint.hide", "Hide").into() },
+            HintItem { key: hide_key(raw).into(), action: tr("menu.f10.hint.hide", "Hide").into() },
         ];
     }
     vec![
@@ -563,7 +572,7 @@ fn parse_hints(raw: &str) -> Vec<HintItem> {
         HintItem { key: "L/R / LB·RB".into(), action: tr("menu.f10.hint.tab", "Tab").into() },
         HintItem { key: "Enter / A".into(), action: tr("menu.f10.hint.toggle_edit", "Toggle / Edit").into() },
         HintItem { key: "Esc / B".into(), action: tr("menu.f10.hint.close", "Close").into() },
-        HintItem { key: "F10".into(), action: tr("menu.f10.hint.hide", "Hide").into() },
+        HintItem { key: hide_key(raw).into(), action: tr("menu.f10.hint.hide", "Hide").into() },
     ]
 }
 
@@ -974,7 +983,7 @@ fn backdrop_canvas(layout: &MenuLayout, theme: &GlassTheme, style: MenuStyle) ->
             );
         }
         MenuStyle::Game => {
-            // Authentic GTA 6 matte dark obsidian backdrop (~92% alpha), sharp 3px
+            // Authentic game matte dark obsidian backdrop (~92% alpha), sharp 3px
             // corners, subtle 1px hairline border. No neon beam, no corner glows.
             let r = (3.0 * s).max(2.0);
             canvas.drop_shadow_rounded_rect(
@@ -1811,7 +1820,7 @@ fn paint_settings_card(
 }
 
 // ============================================================================
-// Authentic GTA 6 "Game Style" Monochrome Pause / Settings Menu Theme
+// Authentic game "Game Style" Monochrome Pause / Settings Menu Theme
 // ============================================================================
 
 const GAME_CARD_BG: [u8; 4] = [0x0f, 0x11, 0x17, 224];
@@ -2077,7 +2086,7 @@ fn paint_game_settings_list(canvas: &mut Canvas, model: &MenuModel, layout: &Men
         let sel = row.selected;
         let r = (2.0 * s).max(1.5);
         if sel {
-            // Iconic GTA 6 solid crisp white highlight bar with dark ink.
+            // The game's solid crisp white highlight bar with dark ink.
             canvas.fill_rounded_rect(rect, r, GAME_BAR_BG);
         } else if row.hovered {
             canvas.fill_rounded_rect(rect, r, GAME_HOVER);
@@ -2506,7 +2515,7 @@ fn paint_game_status(canvas: &mut Canvas, model: &MenuModel, layout: &MenuLayout
     }
 }
 
-fn paint_game_footer(canvas: &mut Canvas, _model: &MenuModel, layout: &MenuLayout) {
+fn paint_game_footer(canvas: &mut Canvas, model: &MenuModel, layout: &MenuLayout) {
     let s = layout.scale;
     let foot = layout.footer;
     let cy = foot.center_y();
@@ -2516,14 +2525,17 @@ fn paint_game_footer(canvas: &mut Canvas, _model: &MenuModel, layout: &MenuLayou
     let (_, sh) = Canvas::measure_text(FontStyle::Numeric, 10.5 * s, &sig);
     canvas.draw_text(foot.x + 22.0 * s, cy - sh * 0.5, FontStyle::Numeric, 10.5 * s, rgba(GAME_SUBTLE, 240), TextAlign::Left, &sig);
 
-    // Minimalist GTA 6 dark-keycap prompt strip on bottom-right.
+    // Minimalist dark-keycap prompt strip on bottom-right.
     let tr = super::tr;
+    // (F10 closes it whatever the player's key is.)
+    let hide = tr("menu.f10.hint.hide", "Hide");
+    let hide_key = model.hints.iter().find(|hint| hint.action == hide).map_or_else(|| "F10".to_owned(), |hint| hint.key.to_uppercase());
     let prompts: [(&str, &str); 5] = [
         ("ESC", tr("menu.f10.hint.back", "Back")),
         ("ENTER", tr("menu.f10.hint.select", "Select")),
         ("<-/->", tr("menu.f10.hint.change", "Change")),
         ("Q/E · LB/RB", tr("menu.f10.hint.category", "Category")),
-        ("F10", tr("menu.f10.hint.close", "Close")),
+        (&hide_key, tr("menu.f10.hint.close", "Close")),
     ];
     let key_font = 10.0 * s;
     let act_font = 11.5 * s;
@@ -2884,6 +2896,8 @@ fn advisor_tag(summary: &str) -> &'static str {
         "LOW MEMORY"
     } else if up.contains("COMPILING") {
         "SHADERS"
+    } else if up.starts_with("IDLE") {
+        "IDLE SAVER"
     } else if up.contains("CAP") {
         "FPS CAP"
     } else if up.starts_with("GPU") {
@@ -4279,6 +4293,7 @@ mod tests {
             (Diagnosis::Fine { busy: 78.0 }, "OK"),
             (Diagnosis::GpuBound { busy: 97.0, fix: GpuFix::Resolution }, "GPU BOUND"),
             (Diagnosis::CpuBound { busy: 40.0, frame_generation: true }, "CPU BOUND"),
+            (Diagnosis::IdleSaver { cap: 5 }, "IDLE SAVER"),
             (Diagnosis::FrameCap { cap: 30 }, "FPS CAP"),
             (Diagnosis::FrameCap { cap: 60 }, "FPS CAP"),
             (Diagnosis::VramFull { usage, fix: VramFix::RayReconstruction }, "VRAM FULL"),
@@ -4394,6 +4409,15 @@ mod tests {
         assert_eq!(status_heading(&model.status_note), ("RESTART REQUIRED", true));
         let theme = GlassTheme::from_palette(OverlayPalette::SUNSET);
         assert!(render_menu(&model, 1920, 1080, &theme).is_some());
+    }
+
+    #[test]
+    fn the_hints_say_the_key_that_hides_the_menu() {
+        let last = |raw: &str| parse_hints(raw).pop().unwrap().key;
+        assert_eq!(last("A/Enter change   B/Esc close   F10 hide"), "F10");
+        assert_eq!(last("A/Enter change   B/Esc close   Page Up hide"), "Page Up");
+        assert_eq!(last("A/Enter filter/refresh  Esc close  Home hide"), "Home");
+        assert_eq!(last("A/Enter filter/refresh   B/Esc close"), "F10");
     }
 
     #[test]

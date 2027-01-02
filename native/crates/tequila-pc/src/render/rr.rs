@@ -28,6 +28,8 @@ use super::records::Says;
 use super::textures::Tex;
 use crate::title::get;
 
+#[path = "rr_glow.rs"]
+pub(super) mod glow;
 #[path = "rr_reflections.rs"]
 mod reflections;
 #[path = "rr_objects.rs"]
@@ -204,8 +206,18 @@ pub(super) fn asked() -> bool {
     ASKED.load(Relaxed)
 }
 
+/// Whether whoever makes the engine's picture has it for this card.
 pub(super) fn is_offered() -> bool {
+    if super::upscaler::by_anr() { super::anr::rays() } else { offered_by_nvidia() }
+}
+
+pub(super) fn offered_by_nvidia() -> bool {
     THERE.load(Relaxed)
+}
+
+/// [`enabled`], before the engine has asked who makes its picture: if ANR is to do it.
+pub(super) fn enabled_by_anr() -> bool {
+    usable(asked(), super::anr::rays(), BACKOFF.permanent(), super::light::rays)
 }
 
 /// Whether to prepare it at startup. A temporary budget pause is reversible.
@@ -224,11 +236,11 @@ pub(super) fn no_room_active() -> bool {
     NO_ROOM.load(Relaxed)
 }
 
-/// Whether it is to make the pictures: never while another than DLSS makes them, whatever the player said of it. (Then the engine's surfaces are
+/// Whether it is to make the pictures: never while another than DLSS (or ANR, which has one too) makes them, whatever the player said of it. (Then the engine's surfaces are
 /// not kept for it, nothing runs beside the next frame for it, and its shadows and reflections stay the engine's.)
 #[inline]
 pub(super) fn on() -> bool {
-    super::upscaler::may_be_dlss() && enabled() && !no_room_active() && !backing_off()
+    (super::upscaler::may_be_dlss() || super::upscaler::by_anr()) && enabled() && !no_room_active() && !backing_off()
 }
 
 /// The card has too little memory for it just now.
@@ -261,6 +273,7 @@ pub(super) fn shows(render: [u32; 2], output: [u32; 2]) {
     if car_opt() {
         NEED.store(need(render, output), Relaxed);
     }
+    sync_glass_rays();
 }
 
 /// The bytes it takes of the card for a picture: the library's part, and our [`FORMATS`] with the distance that is kept. The library's is a line through
@@ -310,9 +323,15 @@ pub(super) fn hold_force() {
     FORCE_HELD.store(true, Relaxed);
 }
 
-/// It never steps aside: chosen, or by `LARP_RR_FORCE=1` or `LARP_FORCE_RT=1`.
+/// It is told of the water (`LARP_RR_WATER`).
+pub(super) fn knows_water() -> bool {
+    reflections::water()
+}
+
+/// It never steps aside: chosen, or by `LARP_RR_FORCE=1` or `LARP_FORCE_RT=1`, or because the light is that of paths ([`super::vipt`]), which nothing
+/// else makes a picture of.
 pub(super) fn force_enabled() -> bool {
-    FORCE.load(Relaxed) || FORCE_HELD.load(Relaxed) || forced_by_environment()
+    super::vipt::on() || FORCE.load(Relaxed) || FORCE_HELD.load(Relaxed) || forced_by_environment()
 }
 
 fn forced_by_environment() -> bool {
@@ -455,6 +474,105 @@ fn left_out(value: &str) -> [bool; 2] {
     [value == "0" || value.eq_ignore_ascii_case("reflections"), value == "0"]
 }
 
+/// A float written by the engine and its redirected slot in nearby memory.
+struct GlassRead {
+    engine: usize,
+    ours: usize,
+    raw: f32,
+    aimed: Vec<(usize, Vec<u8>, &'static [u8])>,
+}
+
+impl GlassRead {
+    fn set(&self, off: bool) {
+        // SAFETY: both addresses live for the process lifetime and are 4-byte aligned.
+        unsafe {
+            let engine = (*(self.engine as *const AtomicU32)).load(Relaxed);
+            (*(self.ours as *const AtomicU32)).store(if off { self.raw.to_bits() } else { engine }, Relaxed);
+        }
+    }
+}
+
+static GLASS_RAYS: OnceLock<Vec<GlassRead>> = OnceLock::new();
+
+fn keep_glass_rays_from(raw_keeps: Option<&str>, glass_switch: Option<&str>) -> bool {
+    let kept_raw = raw_keeps.is_some_and(|s| s.split(',').any(|w| w.trim().eq_ignore_ascii_case("glass")));
+    let disabled = glass_switch.is_some_and(|v| ["0", "off", "false", "no"].contains(&v.trim().to_ascii_lowercase().as_str()));
+    kept_raw || disabled
+}
+
+fn keep_glass_rays() -> bool {
+    keep_glass_rays_from(std::env::var("LARP_RAW_KEEPS").ok().as_deref(), std::env::var("LARP_RR_GLASS_RAYS").ok().as_deref())
+}
+
+fn aimed_patch(expect: &[u8], address: usize, at: usize, ours: usize) -> Option<Vec<u8>> {
+    let end = at.checked_add(expect.len())?;
+    if address.checked_add(4)? > expect.len() {
+        return None;
+    }
+    let disp = i32::try_from(ours as isize - end as isize).ok()?;
+    let mut new = expect.to_vec();
+    new[address..address + 4].copy_from_slice(&disp.to_le_bytes());
+    Some(new)
+}
+
+unsafe fn restore_aimed(aimed: Vec<(usize, Vec<u8>, &'static [u8])>) {
+    for (at, new, old) in aimed {
+        // SAFETY: by contract; bytes are verified before restoring.
+        let _ = unsafe { larp_loader::patch(at, &new, old) };
+    }
+}
+
+unsafe fn install_glass_rays(base: usize, build: &larp_game::KnownBuild) -> Vec<GlassRead> {
+    let mut all = Vec::new();
+    for v in build.glass_rays {
+        let engine = base + v.rva;
+        let result = larp_loader::near_data(engine, 8).map_err(|e| e.to_string()).and_then(|ours| {
+            let mut aimed = Vec::new();
+            for p in v.places {
+                let at = base + p.rva;
+                let Some(new) = aimed_patch(p.expect, p.address, at, ours) else {
+                    // SAFETY: by contract.
+                    unsafe { restore_aimed(aimed) };
+                    return Err(format!("+{:#x}: out of reach", p.rva));
+                };
+                // SAFETY: by contract; original bytes verified before patching.
+                if let Err(e) = unsafe { larp_loader::patch(at, p.expect, &new) } {
+                    // SAFETY: by contract.
+                    unsafe { restore_aimed(aimed) };
+                    return Err(format!("+{:#x}: {e}", p.rva));
+                }
+                aimed.push((at, new, p.expect));
+            }
+            Ok(GlassRead { engine, ours, raw: v.raw, aimed })
+        });
+        match result {
+            Ok(one) => {
+                // Start with the title's own value until Ray Reconstruction turns on.
+                one.set(false);
+                all.push(one);
+            }
+            Err(e) => {
+                tracing::warn!("Ray Reconstruction: glass-ray decimation stays enabled ({}): {e}", v.name);
+                for prev in all.drain(..) {
+                    // SAFETY: by contract.
+                    unsafe { restore_aimed(prev.aimed) };
+                }
+                break;
+            }
+        }
+    }
+    all
+}
+
+/// Switches redirected glass-ray parameters between all-4-rays (when DLSS RR is active) and the engine's own values.
+/// (Those too while VIPT draws what windows mirror: all four rays of every pixel would be for nothing.)
+pub(super) fn sync_glass_rays() {
+    if let Some(glass) = GLASS_RAYS.get() {
+        let disable_decimation = on() && !super::vipt::has_the_panes();
+        glass.iter().for_each(|r| r.set(disable_decimation));
+    }
+}
+
 /// Leaves them out: only at the start.
 ///
 /// # Safety
@@ -467,6 +585,14 @@ pub(super) unsafe fn filters_off(base: usize) {
         match unsafe { larp_loader::patch(base + p.rva, p.expect, p.write) } {
             Ok(()) => tracing::info!("LARP_TITLE_DENOISERS: the engine's {}", p.name),
             Err(e) => tracing::warn!("LARP_TITLE_DENOISERS: the engine's filter stays ({} at +{:#x}): {e}", p.name, p.rva),
+        }
+    }
+    if !keep_glass_rays() {
+        // SAFETY: by contract.
+        let glass = unsafe { install_glass_rays(base, build) };
+        if !glass.is_empty() {
+            tracing::info!("Ray Reconstruction: glass-ray decimation disabled while RR is active (LARP_RR_GLASS_RAYS=0 or LARP_RAW_KEEPS=glass restores)");
+            let _ = GLASS_RAYS.set(glass);
         }
     }
 }
@@ -526,6 +652,27 @@ impl View {
         let mut all = [p[2][2]; 13];
         [axis(right, p[0][0]), axis(up, p[1][1]), axis(back, p[3][2])].iter().enumerate().for_each(|(i, row)| all[4 * i..4 * i + 4].copy_from_slice(row));
         all
+    }
+
+    /// The camera of the next frame, if it goes on as from `before` to this one.
+    fn next(&self, before: &View) -> View {
+        // (Both turn only: the way back is the matrix on its side.)
+        let turned: Matrix = std::array::from_fn(|i| std::array::from_fn(|j| {
+            (0..4).flat_map(|k| (0..4).map(move |l| (k, l))).map(|(k, l)| self.turned[i][k] * before.turned[l][k] * self.turned[l][j]).sum()
+        }));
+        let back = std::array::from_fn(|i| std::array::from_fn(|j| turned[j][i]));
+        View { turned, back, eye: std::array::from_fn(|i| 2.0 * self.eye[i] - before.eye[i]), ..*self }
+    }
+
+    /// Whether it looks from the same place the same way as another, and makes a picture alike.
+    fn same(&self, other: &View) -> bool {
+        self.eye == other.eye && self.turned == other.turned && self.alike(other)
+    }
+
+    /// Whether it makes a picture as another does, from less than a hundred metres away: that of a shadow or a mirror does not.
+    fn alike(&self, other: &View) -> bool {
+        let lens = |v: &View| [v.projection[0][0], v.projection[1][1]];
+        lens(self).iter().zip(lens(other)).all(|(a, b)| (a / b - 1.0).abs() < 0.05) && (0..3).map(|i| (self.eye[i] - other.eye[i]).powi(2)).sum::<f32>() < 1e4
     }
 
     /// Whether a picture drawn with it is moved by so many pixels.
@@ -777,7 +924,7 @@ fn look(told: &Told, w: &Wanted, now: u64) -> Result<Found, Missing> {
     if since > FRESH {
         return Err(Missing { why: "the engine draws no surfaces".into(), since: Some(since) });
     }
-    let [a, b, c] = surfaces.textures.each_ref().map(Weak::upgrade);
+    let [a, b, c] = surfaces.textures.each_ref().map(Tex::still);
     let textures = a.zip(b).zip(c).map(|((a, b), c)| [a, b, c]).ok_or("the engine's surfaces are gone")?;
     let view = camera(told, w, now);
     if view.is_none() {
@@ -814,6 +961,7 @@ pub(super) fn find(r: &Renderer, wanted: &Wanted) -> Result<Found, Missing> {
 }
 
 fn without(why: &str) {
+    crate::journal::without_rays(why);
     static SAID: Mutex<Vec<String>> = Mutex::new(Vec::new());
     let mut said = held(&SAID);
     if said.len() < 20 && !said.iter().any(|s| s == why) {
@@ -824,6 +972,7 @@ fn without(why: &str) {
 
 /// It made a picture.
 pub(super) fn made() {
+    crate::journal::by_rays();
     if BACKOFF.reset(None) {
         tracing::info!("Ray Reconstruction: active again");
         super::dlss::log_state("rr_resumed");
@@ -964,7 +1113,7 @@ fn poll(short: bool) {
     }
     let Some(lists) = LISTS.get() else { return };
     let retire = *RETIRE.get_or_init(|| dlss_inputs::says("LARP_PC_RR_GUIDE_RETIRE"));
-    let pressure = detach_guides(super::dlss::has_dlss(), on(), short, dlss_inputs::vram_trim());
+    let pressure = detach_guides(super::dlss::may_reconstruct(), on(), short, dlss_inputs::vram_trim());
     // Submission::through covers open, delayed and submitted pairs on every queue.
     // Device removal can signal all fence values without completing any work.
     let through = |when| lists.through(when) && super::card::get().is_some_and(|card| {
@@ -974,7 +1123,8 @@ fn poll(short: bool) {
     let done = held(&GUIDES).poll(retire, pressure, through);
     drop(done);
     objects::poll(retire, pressure, through);
-    reflections::poll(retire, pressure, through);
+    reflections::poll(retire, pressure, &through);
+    glow::poll(retire, pressure, through);
     super::rr_hit::poll(retire, pressure, through);
     super::dlss::sweep(through);
 }
@@ -1122,9 +1272,13 @@ pub(super) fn guides_in<'a>(
     }
     let writes = [0, 1, 2, 3, 4].map(|i| (&guides[i], FORMATS[i]));
     let mut words = words(render, found.view.as_ref(), flags, size, planes.unwrap_or_default());
-    if raw.is_none() {
-        found.snapshots.bind(&mut reads, &mut words);
+    let rays = raw.is_some();
+    found.snapshots.bind(&mut reads, &mut words, rays);
+    let tries = super::raw::tries();
+    if rays && !tries.guides {
+        words[15] &= !(reflections::WATER | reflections::WATER_RAYS);
     }
+    let moves = super::raw::specmv() || tries.motion;
     let clean = {
         let mut slot = held(&PASS);
         let Some(pass) = slot.as_mut() else { return Err("Ray Reconstruction guide pass is unavailable".into()) };
@@ -1140,9 +1294,20 @@ pub(super) fn guides_in<'a>(
         clean
     };
     let done = raw.filter(|_| !untraced).map(|raw| raw.record(device, batch, writes[2], writes[3]));
-    dlss_inputs::guide_barriers(batch.list, guides, clean, false, done.is_some());
+    let raw_done = done.is_some();
+    dlss_inputs::guide_barriers(batch.list, guides, clean, false, raw_done);
     done.transpose()?;
-    if let Some(motion) = reflections::record_motion(device, batch, found, words, reads, guides) {
+    if rays && words[15] & reflections::WATER != 0 {
+        reflections::record_water_hit(device, batch, words, &reads, writes[3], found.nothing).ok_or("the water's distances have no pass")?;
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| tracing::info!("Max Ray Tracing: Ray Reconstruction is told of the water, and not of the ground below it"));
+    }
+    if raw_done && moves {
+        words[15] |= reflections::SCENE_RAYS;
+    }
+    // (With raw rays the model finds the movement of what is mirrored by the distances. The water's alone would give all else the ground's.)
+    if (!super::raw::goes() || moves)
+        && let Some(motion) = reflections::record_motion(device, batch, found, words, reads, guides) {
         let _ = found.motion.set(motion);
     }
     let [a, b, c, d, mask] = guides;
@@ -1645,6 +1810,21 @@ mod retirement {
         assert!(cache.poll(false, false, |when| when < opened).is_empty());
         assert_eq!(cache.poll(false, false, |_| true), [Arc::new(1)]);
         assert_eq!(*cache.acquire(|&size| size == 2160).unwrap(), 2);
+    }
+
+    #[test]
+    fn glass_rays_opt_out_and_displacement_patching() {
+        assert!(!keep_glass_rays_from(None, None));
+        assert!(!keep_glass_rays_from(Some("screen,earlier"), Some("1")));
+        assert!(keep_glass_rays_from(Some(" Screen , glass "), None));
+        assert!(keep_glass_rays_from(None, Some("0")));
+        assert!(keep_glass_rays_from(None, Some(" off ")));
+        let expect = [0xc5, 0xfa, 0x10, 0x15, 0, 0, 0, 0];
+        let patched = aimed_patch(&expect, 4, 0x1_4000_1000, 0x1_4000_1108).unwrap();
+        assert_eq!(&patched[..4], &expect[..4]);
+        assert_eq!(i32::from_le_bytes(patched[4..8].try_into().unwrap()), 0x100);
+        assert!(aimed_patch(&expect, 5, 0x1_4000_1000, 0x1_4000_1108).is_none());
+        assert!(aimed_patch(&expect, 4, 0x1_4000_1000, 0x2_5000_0000).is_none());
     }
 
     #[test]

@@ -89,6 +89,8 @@ fn buffers_asked(said: Option<&str>) -> u32 {
 /// Presents the card may not be through with. The next one waits.
 const IN_THE_AIR: usize = 8;
 const CORNER: &[u8] = include_bytes!("../../shaders/screen_corner.dxil");
+/// For what has the interface in it: it finds where the radar and what stands on it begin.
+const LAID_CORNER: &[u8] = include_bytes!("../../shaders/screen_laid_corner.dxil");
 const TEXEL_WORDS: usize = 23;
 const TEXEL: &[u8] = include_bytes!("../../shaders/screen_texel.dxil");
 const PANE: &[u8] = include_bytes!("../../shaders/screen_pane.dxil");
@@ -121,7 +123,15 @@ const BRIGHT: u32 = 12;
 /// Somebody who wants to have what the window shows.
 pub(crate) trait Shots: Send {
     fn wants(&self, frame: u64) -> bool;
+    /// Whether this capture is a Photo Mode photo and must exclude Tequila overlay panes.
+    fn photo(&self, _frame: u64) -> bool {
+        false
+    }
     fn take(&self, frame: u64, shot: Shot);
+    /// Whether that frame is shown without our panels, so that the picture of it has none.
+    fn bare(&self, _frame: u64) -> bool {
+        false
+    }
 }
 
 /// What the window showed.
@@ -231,6 +241,12 @@ impl Screen {
     /// As [`Self::show`].
     pub(crate) unsafe fn show_behind(&self, count: u32, first: *const Plane, lists: Option<&Submission>) {
         let asked = Instant::now();
+        let behind = lock(&self.0).waits_for_the_card();
+        if let Some((fence, n)) = behind {
+            // (Without the window's lock: the last frame's pictures are shown meanwhile. Without an event the call itself waits, and a card that is gone ends it.)
+            // SAFETY: a fence of ours.
+            let _ = unsafe { fence.SetEventOnCompletion(n, Default::default()) };
+        }
         let mut s = lock(&self.0);
         let began = Instant::now();
         slow::spent(On::Window, began - asked);
@@ -431,8 +447,8 @@ impl State {
             Ok((tex, format))
         };
         let (picture, format) = texture(&planes[under])?;
-        // (More than one over the picture never comes.)
-        let over = planes.iter().enumerate().find(|&(i, _)| i != under && !crate::trainer::interface_hidden()).map(|(_, p)| texture(p).map(|(t, f)| (t, f, p.colours == BRIGHT))).transpose()?;
+        // (More than one over the picture never comes. None is laid there for the trainer, and while the free camera is out: `scene/hud.rs`.)
+        let over = planes.iter().enumerate().find(|&(i, _)| i != under && !crate::trainer::interface_hidden() && !crate::scene::hud::hidden()).map(|(_, p)| texture(p).map(|(t, f)| (t, f, p.colours == BRIGHT))).transpose()?;
         // (Also when nobody is to see it.)
         let apart = planes.len() > 1;
         let size = [picture.title.width as u32, picture.title.height];
@@ -473,6 +489,9 @@ impl State {
             self.catch_up()?;
             let _its = lock(&turn);
             self.settle()?;
+            // Switching FG off and back on can move presents to a different queue.
+            // These fences belong to the old queue, which has already drained.
+            self.generated.forget_completed_reads();
             if let Some(chain) = self.chain.take() {
                 let leaving = chain.intel.is_some() && !intel || chain.streamline.is_some() && !proxied;
                 chain.retire();
@@ -495,6 +514,12 @@ impl State {
                     tracing::warn!(why, "PC renderer: overlay prewarm failed; falling back to lazy init");
                 }
                 let make = |owner| Chain::new(&self.device, queue, window, size, shown, owner, dlss);
+                if hands != Hands::Windows {
+                    crate::settings::trial_begin(crate::settings::trials::Group::FrameGen);
+                    if let Some(card) = super::card::get() {
+                        super::driver_profile::recheck_driver_fg_multiplier_now(card.vendor, &card.device, generate::asked().0 > 0);
+                    }
+                }
                 self.chain = Some(make_chain(hands, make, streamline::leave)?);
                 window
             }
@@ -519,10 +544,17 @@ impl State {
             chain.change(&self.device, size, shown, &mut self.pass, &mut self.sheets)?;
         }
         if let Some(through) = chain.streamline.as_mut().filter(|t| t.is_news(dlss)) {
+            if dlss {
+                crate::settings::trial_begin(crate::settings::trials::Group::FrameGen);
+                if let Some(card) = super::card::get() {
+                    super::driver_profile::recheck_driver_fg_multiplier_now(card.vendor, &card.device, generate::asked().0 > 0);
+                }
+            }
             let _its = lock(&turn);
             through.asked(dlss);
         }
         let panes = match (&mut chain.streamline, &self.sheets.growth) {
+            _ if self.shots.bare(frame) => Vec::new(),
             (Some(through), Some(growth)) => {
                 // A proxy always uses the engine queue. Only complete sets of panels are published.
                 match through.panels.ready(&mut self.sheets.all, growth, self.air.done(By::Engine), || (self.over)(size)) {
@@ -630,9 +662,22 @@ impl State {
                 under: Part { texture: turned.as_ref().unwrap_or(texture), format: format_of_it, bright },
                 over: ui,
                 white,
-                shines: hdr::laid_as_light(chain.bright, picture_is),
+                shines: hdr::laid_as_light(chain.bright),
             };
             self.pass.draw(&self.device, &list, n as u32, *view, canvas, picture_is, shown, &laid)?;
+            let want_shot = self.shots.wants(frame);
+            let clean_photo = want_shot && self.shots.photo(frame);
+            let mut now = Use::Target;
+            let mut read = None;
+            if clean_photo {
+                barrier(&list, buffer, now, Use::CopiedFrom);
+                now = Use::CopiedFrom;
+                read = Some(read_back(&self.device, &list, buffer)?);
+                if !panes.is_empty() {
+                    barrier(&list, buffer, now, Use::Target);
+                    now = Use::Target;
+                }
+            }
             for pane in &panes {
                 let sheet = Sheet::of(&mut self.sheets, &self.device, pane, done);
                 let laid = sheet.and_then(|at| self.pass.lay(&self.device, &list, shown, pane, at, chain.white()));
@@ -641,14 +686,11 @@ impl State {
                     note(&mut self.whys, format!("a panel: {why}"));
                 }
             }
-            let mut now = Use::Target;
-            let read = if self.shots.wants(frame) {
+            if want_shot && !clean_photo {
                 barrier(&list, buffer, now, Use::CopiedFrom);
                 now = Use::CopiedFrom;
-                Some(read_back(&self.device, &list, buffer)?)
-            } else {
-                None
-            };
+                read = Some(read_back(&self.device, &list, buffer)?);
+            }
             barrier(&list, buffer, now, Use::Shown);
             read
         };
@@ -690,6 +732,7 @@ impl State {
             through.asks(told.as_mut());
         }
         super::antilag::rendered();
+        super::input_wait::shown();
         let marked = match &told {
             // (Streamline was told of the frame by this number.)
             Some(told) => {
@@ -701,9 +744,10 @@ impl State {
         tickhold::presented(marked, number);
         let makes = told.as_ref().is_some_and(Turn::makes);
         let out = Out { loose: dlss && chain.streamline.is_some() && through::unsynced(), ..chain.out() };
-        tickhold::synced_to(if makes || chain.intel.is_some() || out.loose { None } else { refresh::waited(chain.window) });
+        let counts = counts_refreshes(makes, chain.intel.is_some(), out.loose, reflex::vsync_hold());
+        tickhold::synced_to(if counts { refresh::waited(chain.window) } else { None });
         let began = Instant::now();
-        let paced = self.generated.on() || chain.intel.is_some() || makes;
+        let paced = paces_itself(self.generated.on(), chain.intel.is_some(), makes, dlss, chain.streamline.is_some());
         let (done, mut more) = match &mut chain.intel {
             Some(intel) => intel.proxy.presenting(|| out.present(paced, false)),
             None => (out.present(paced, false), 0),
@@ -715,10 +759,30 @@ impl State {
             more = through.presented(told, done.is_ok());
         }
         done?;
+        presented(more > 0);
         frames::given_with(more);
+        super::rr::sync_glass_rays();
         self.shown += 1;
         Ok(true)
     }
+}
+
+/// Records one real present for startup trial rollback and periodically re-checks NVIDIA's FG multiplier override.
+pub(super) fn presented(fg_ran: bool) {
+    static LAST_EVAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let eval = super::dlss::evaluated();
+    let upscaler_ran = LAST_EVAL.swap(eval, std::sync::atomic::Ordering::Relaxed) != eval;
+    crate::settings::trial_tick_present(crate::settings::trials::Group::Upscaler, upscaler_ran);
+    crate::settings::trial_tick_present(crate::settings::trials::Group::FrameGen, fg_ran);
+    if let Some(card) = super::card::get() {
+        super::driver_profile::maybe_recheck_driver_fg_multiplier(card.vendor, &card.device, fg_ran || generate::asked().0 > 0);
+    }
+}
+
+/// Whether a present is left to whoever paces the generated pictures, without [`refresh::wait`] before it. While DLSS's are asked for through Streamline's
+/// buffers that is also so of a frame shown alone: a wait on the screen's refreshes before such a present made runs of frames of 50 ms and more.
+fn paces_itself(ours: bool, intels: bool, makes: bool, dlss: bool, streamlines: bool) -> bool {
+    ours || intels || makes || dlss && streamlines
 }
 
 impl Drop for State {
@@ -1458,7 +1522,12 @@ impl Out {
     /// Generated frames have their own pacing, but still honour explicit VSync.
     fn present(&self, paced: bool, generated: bool) -> Result<(), String> {
         hdr::refresh_metadata(&self.swap);
-        let even = !paced && refresh::wait(&self.swap, frames::drawn());
+        let even = if paced {
+            refresh::clear_holds();
+            false
+        } else {
+            refresh::wait(&self.swap, frames::drawn())
+        };
         let interval = if self.loose { 0 } else { refresh::interval() };
         let how = present_flags(interval, !even && !self.loose && self.past_refresh());
         // (With V-Sync a frame of a lower limit stays for a whole number of refreshes.)
@@ -1470,6 +1539,12 @@ impl Out {
         vblanks::drain_window(&self.swap, held);
         Ok(())
     }
+}
+
+/// Whether the tick hold is to compare the pictures with the screen's refreshes ([`tickhold::roomy_for`]). Where DLSS makes some of them (`makes`), or
+/// its presents wait for no refresh although V-Sync is asked for (`loose`), only with `hold` ([`reflex::vsync_hold`]). Intel's has a latency library of its own.
+const fn counts_refreshes(makes: bool, intel: bool, loose: bool, hold: bool) -> bool {
+    !intel && (hold || !makes && !loose)
 }
 
 fn present_flags(interval: u32, tears: bool) -> DXGI_PRESENT {
@@ -1664,7 +1739,7 @@ impl Pass {
             D3D12_ROOT_PARAMETER1 {
                 ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
                 Anonymous: D3D12_ROOT_PARAMETER1_0 { Constants: D3D12_ROOT_CONSTANTS { Num32BitValues: TEXEL_WORDS as u32, ..Default::default() } },
-                ShaderVisibility: D3D12_SHADER_VISIBILITY_PIXEL,
+                ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
             },
             // A panel's texels.
             D3D12_ROOT_PARAMETER1 {
@@ -1745,7 +1820,7 @@ impl Pass {
         let signature = if draw == Draw::Panel { self.pane_signature.as_ref().ok_or("no panel signature")? } else { &self.signature };
         let mut desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
             pRootSignature: ManuallyDrop::new(Some(signature.clone())),
-            VS: code(CORNER),
+            VS: code(if pane { CORNER } else { LAID_CORNER }),
             PS: code(pixel),
             SampleMask: u32::MAX,
             RasterizerState: D3D12_RASTERIZER_DESC { FillMode: D3D12_FILL_MODE_SOLID, CullMode: D3D12_CULL_MODE_NONE, ..Default::default() },
@@ -1951,9 +2026,18 @@ impl Shots for Asked {
         pictures::wanted(frame)
     }
 
+    fn photo(&self, frame: u64) -> bool {
+        pictures::photo(frame)
+    }
+
     fn take(&self, frame: u64, shot: Shot) {
         let bend = pictures::photo(frame);
         pictures::give(frame, move || Self::texels(&shot, bend));
+    }
+
+    /// (The game's Photo Mode hides its own interface, too. Our screenshot key keeps the panels.)
+    fn bare(&self, frame: u64) -> bool {
+        pictures::photo(frame)
     }
 }
 
@@ -2008,6 +2092,16 @@ fn dimmed(c: [f64; 3], white: f64, bend: bool) -> [f64; 3] {
     // BT.2020 to BT.709.
     const NARROW: [[f64; 3]; 3] = [[1.6604910, -0.5876411, -0.0728499], [-0.1245505, 1.1328999, -0.0083494], [-0.0181508, -0.1005789, 1.1187297]];
     NARROW.map(|row| (row.iter().zip(nits).map(|(m, n)| m * n).sum::<f64>() / white).max(0.0)).map(|light| if bend { bent(light) } else { light }.min(1.0).powf(1.0 / 2.2))
+}
+
+#[test]
+fn generated_pictures_are_compared_with_the_refresh_unless_switched_off() {
+    // Nothing generated: always. DLSS's, in step with the screen or not: by the switch.
+    assert!([false, true].into_iter().all(|hold| counts_refreshes(false, false, false, hold)));
+    for (makes, loose) in [(true, false), (false, true), (true, true)] {
+        assert_eq!([true, false].map(|hold| counts_refreshes(makes, false, loose, hold)), [true, false], "{makes} {loose}");
+        assert!(!counts_refreshes(makes, true, loose, true), "Intel's");
+    }
 }
 
 #[test]
@@ -2150,6 +2244,20 @@ fn chain_setup_warms_the_first_panel_and_format_changes_before_any_overlay() {
     // SAFETY: created on this thread and no longer used for presents.
     unsafe { DestroyWindow(HWND(window as _)) }.unwrap();
     assert_eq!(gpu.complaints(), Vec::<String>::new());
+}
+
+#[test]
+fn a_frame_shown_alone_through_streamline_waits_for_no_refresh_while_dlss_is_asked_for() {
+    // (Ours, Intel's, made: none of these, as for a menu or a frame with nothing to be made of.)
+    assert!(paces_itself(false, false, false, true, true));
+    // Streamline's buffers without DLSS's pictures, DLSS asked for with the ordinary ones, and neither: as before.
+    assert!(!paces_itself(false, false, false, false, true));
+    assert!(!paces_itself(false, false, false, true, false));
+    assert!(!paces_itself(false, false, false, false, false));
+    // Whoever generates still paces its own.
+    assert!(paces_itself(true, false, false, false, false));
+    assert!(paces_itself(false, true, false, false, false));
+    assert!(paces_itself(false, false, true, true, true));
 }
 
 #[test]

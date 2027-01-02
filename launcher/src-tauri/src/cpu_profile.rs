@@ -12,8 +12,11 @@ use serde::Serialize;
 /// Rule: more than 5 workers needs Async Compute Off (1 + workers x 2 must fit
 /// in the title's 12 context slots, see `config::review_workers`).
 pub const PROFILES: &[Profile] = &[
-    Profile { id: "x3d", label: "AMD X3D", workers: 8, async_compute: false },
-    // On fewer than [`HYBRID_EIGHT_THREADS`] threads: the Safe pair ([`Profile::on`]).
+    // The engine's Auto: it picks 8 or 5 from the processors it keeps the game
+    // on, which on a dual-CCD X3D are fewer than the CPU has.
+    // On fewer than [`EIGHT_WORKER_THREADS`] threads: the Safe pair ([`Profile::on`]).
+    Profile { id: "x3d", label: "AMD X3D", workers: 0, async_compute: false },
+    // On fewer than [`EIGHT_WORKER_THREADS`] threads: the Safe pair ([`Profile::on`]).
     // Measured in a busy city street, same build and save, on an i5-14600KF
     // (20 threads): 31.5 and 31.8 base FPS with 5 workers and Async Compute On,
     // 36.4 twice with 8 and Off; the graphics card waited for work 26 % of a
@@ -24,9 +27,9 @@ pub const PROFILES: &[Profile] = &[
 
 const SAFE: Profile = Profile { id: "safe", label: "Safe", workers: 5, async_compute: true };
 
-/// The threads from which a hybrid CPU gets 8 workers: the engine's own limit
+/// The threads from which a CPU can get 8 workers: the engine's own limit
 /// for them (`default_workers` in `apps/larp/src/subrender.rs`).
-pub const HYBRID_EIGHT_THREADS: usize = 16;
+pub const EIGHT_WORKER_THREADS: usize = 16;
 
 /// The profile 0.4.3 to 0.5.2 had for hybrids of 24 threads and more. Its
 /// values are what `hybrid` gives those CPUs now, so a saved one becomes it.
@@ -57,10 +60,10 @@ impl Profile {
         Values { workers: self.workers, async_compute: self.async_compute }
     }
 
-    /// The profile with the values it has on `cpu`: a hybrid with too few
-    /// threads to feed 8 workers keeps the game's own 5.
+    /// The profile with the values it has on `cpu`: a hybrid or X3D with too
+    /// few threads to feed 8 workers keeps the game's own 5.
     fn on(self, cpu: &CpuInfo) -> Self {
-        if self.id == "hybrid" && cpu.logical_cores < HYBRID_EIGHT_THREADS {
+        if matches!(self.id, "hybrid" | "x3d") && cpu.logical_cores < EIGHT_WORKER_THREADS {
             return Self { workers: SAFE.workers, async_compute: SAFE.async_compute, ..self };
         }
         self
@@ -148,6 +151,21 @@ pub fn resolve(id: &str, cpu: &CpuInfo) -> Option<Values> {
     }
 }
 
+/// Adjusts a resolved CPU profile for the GPU vendor.
+///
+/// On discrete non-AMD GPUs, `engine/beside.rs` dynamically lends the
+/// remaining async compute contexts alongside 8 recording workers (and enables
+/// 4-way lighting split), so keeping async compute enabled improves both CPU-bound
+/// and 4K GPU-bound frame times. AMD GPUs stay off until RDNA async-compute water
+/// flicker is fully resolved.
+pub fn for_card(values: Values, amd_gpu: bool) -> Values {
+    if !amd_gpu && values.workers > 5 {
+        Values { workers: values.workers, async_compute: true }
+    } else {
+        values
+    }
+}
+
 pub fn describe(values: Values) -> String {
     let workers = match values.workers {
         0 => "Auto Subrender Workers".to_owned(),
@@ -159,6 +177,57 @@ pub fn describe(values: Values) -> String {
 
 fn is_x3d(name: &str) -> bool {
     name.to_ascii_uppercase().contains("X3D")
+}
+
+/// The Ryzen X3D models that have two threads to a core. A model that is not listed gets no notice.
+const X3D_WITH_SMT: &[&str] = &[
+    "5500X3D", "5600X3D", "5700X3D", "5800X3D", "7500X3D", "7600X3D", "7800X3D", "7900X3D", "7945HX3D", "7950X3D",
+    "9800X3D", "9850X3D", "9900X3D", "9950X3D", "9955HX3D",
+];
+
+/// What Windows says of the whole processor, whatever this process may use of it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Threads {
+    pub cores: usize,
+    pub logical: usize,
+}
+
+/// Whether to say that SMT may be off: an X3D that has it shows one thread to every core. In a virtual machine (`guest`)
+/// the count is the machine's setting, not the processor's.
+fn smt_off(name: Option<&str>, threads: Option<Threads>, guest: bool) -> Option<Threads> {
+    let known = |word: &str| X3D_WITH_SMT.iter().any(|model| word.eq_ignore_ascii_case(model));
+    let has_smt = name?.split_whitespace().any(known);
+    threads.filter(|t| has_smt && !guest && t.cores > 1 && t.logical == t.cores)
+}
+
+/// The cores and threads for the launcher's notice, `None` where there is nothing to say.
+pub fn smt_tip(cpu: &CpuInfo) -> Option<Threads> {
+    smt_off(cpu.name.as_deref(), threads_of(&cores()), guest())
+}
+
+/// Whether Windows runs in a virtual machine. The hypervisor bit alone does not say so: with Hyper-V or memory integrity on,
+/// the PC's own Windows runs on Microsoft's hypervisor too, as the partition that may create others.
+#[cfg(target_arch = "x86_64")]
+fn guest() -> bool {
+    use std::arch::x86_64::__cpuid;
+    // Leaves 0x40000000 and up are only read where the processor says that a hypervisor answers them.
+    if __cpuid(1).ecx & 1 << 31 == 0 {
+        return false;
+    }
+    let first = __cpuid(0x4000_0000);
+    let vendor = [first.ebx, first.ecx, first.edx].map(u32::to_le_bytes).concat();
+    is_guest(&vendor, if first.eax >= 0x4000_0003 { __cpuid(0x4000_0003).ebx } else { 0 })
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+fn guest() -> bool {
+    false
+}
+
+/// `rights`: EBX of leaf 0x40000003, whose lowest bit is `CreatePartitions`.
+fn is_guest(vendor: &[u8], rights: u32) -> bool {
+    vendor != b"Microsoft Hv" || rights & 1 == 0
 }
 
 /// CPU brand string from CPUID leaves 0x80000002..=0x80000004.
@@ -190,8 +259,30 @@ fn cpu_name() -> Option<String> {
 }
 
 /// Hybrid when the processor cores report more than one efficiency class.
+fn hybrid(cores: &[Core]) -> Option<bool> {
+    let first = cores.first()?;
+    Some(cores.iter().any(|core| core.class != first.class))
+}
+
+fn threads_of(cores: &[Core]) -> Option<Threads> {
+    (!cores.is_empty()).then(|| Threads { cores: cores.len(), logical: cores.iter().map(|core| core.threads).sum() })
+}
+
+/// A physical core: its efficiency class and its logical processors.
+#[derive(Clone, Copy)]
+struct Core {
+    class: u8,
+    threads: usize,
+}
+
+/// Every core Windows has. Empty when it cannot be asked.
 #[cfg(windows)]
-fn hybrid() -> Option<bool> {
+fn cores() -> Vec<Core> {
+    read_cores().unwrap_or_default()
+}
+
+#[cfg(windows)]
+fn read_cores() -> Option<Vec<Core>> {
     use windows::Win32::System::SystemInformation::{
         GetLogicalProcessorInformationEx, RelationProcessorCore,
         SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX,
@@ -214,7 +305,7 @@ fn hybrid() -> Option<bool> {
         )
     }
     .ok()?;
-    let mut classes = std::collections::BTreeSet::new();
+    let mut cores = Vec::new();
     let mut offset = 0usize;
     while offset + std::mem::size_of::<u32>() * 2 <= length as usize {
         // SAFETY: each record starts inside the filled range and carries its
@@ -224,16 +315,18 @@ fn hybrid() -> Option<bool> {
             break;
         }
         if record.Relationship == RelationProcessorCore {
-            classes.insert(unsafe { record.Anonymous.Processor.EfficiencyClass });
+            // SAFETY: as above. A core is in one processor group, so it has one mask.
+            let core = unsafe { &record.Anonymous.Processor };
+            cores.push(Core { class: core.EfficiencyClass, threads: core.GroupMask[0].Mask.count_ones() as usize });
         }
         offset += record.Size as usize;
     }
-    (!classes.is_empty()).then(|| classes.len() > 1)
+    Some(cores)
 }
 
 #[cfg(not(windows))]
-fn hybrid() -> Option<bool> {
-    None
+fn cores() -> Vec<Core> {
+    Vec::new()
 }
 
 pub fn detect() -> CpuInfo {
@@ -241,7 +334,7 @@ pub fn detect() -> CpuInfo {
     CpuInfo {
         x3d: name.as_deref().is_some_and(is_x3d),
         name,
-        hybrid: hybrid(),
+        hybrid: hybrid(&cores()),
         logical_cores: std::thread::available_parallelism().map_or(1, usize::from),
     }
 }
@@ -255,6 +348,14 @@ mod tests {
     }
 
     #[test]
+    fn native_non_amd_keeps_async_compute_on_for_8_worker_profiles() {
+        let eight_off = Values { workers: 8, async_compute: false };
+        assert_eq!(for_card(eight_off, false), Values { workers: 8, async_compute: true });
+        assert_eq!(for_card(eight_off, true), eight_off);
+        assert_eq!(for_card(SAFE.values(), false), SAFE.values());
+    }
+
+    #[test]
     fn table_respects_the_async_compute_slot_rule() {
         for p in PROFILES {
             assert!(matches!(p.workers, 0 | 5..=8), "{}", p.id);
@@ -265,7 +366,7 @@ mod tests {
 
     #[test]
     fn provisional_values() {
-        assert_eq!(resolve("x3d", &CpuInfo::default()), Some(Values { workers: 8, async_compute: false }));
+        assert_eq!(resolve("x3d", &CpuInfo::default()), Some(Values { workers: 5, async_compute: true }));
         assert_eq!(resolve("hybrid", &CpuInfo::default()), Some(Values { workers: 5, async_compute: true }));
         assert_eq!(resolve("safe", &CpuInfo::default()), Some(Values { workers: 5, async_compute: true }));
         assert_eq!(resolve("custom", &CpuInfo::default()), None);
@@ -283,7 +384,7 @@ mod tests {
 
         let x3d = cpu("AMD Ryzen 7 7800X3D 8-Core Processor", Some(false), 16);
         assert_eq!(auto_choice(&x3d).profile, Some("x3d"));
-        assert_eq!(resolve("auto", &x3d), Some(Values { workers: 8, async_compute: false }));
+        assert_eq!(resolve("auto", &x3d), Some(Values { workers: 0, async_compute: false }));
 
         let plain = cpu("AMD Ryzen 7 5800X 8-Core Processor", Some(false), 16);
         assert_eq!(auto_choice(&plain).profile, None);
@@ -311,7 +412,64 @@ mod tests {
         }
         assert_eq!(auto_choice(&cpu("AMD X3D", Some(true), 32)).profile, Some("x3d"));
         assert_eq!(resolve("safe", &cpu("Intel P+E", Some(true), 32)), Some(five));
-        assert_eq!(resolve("x3d", &cpu("AMD X3D", Some(false), 12)), Some(eight));
+    }
+
+    #[test]
+    fn an_x3d_leaves_the_worker_count_to_the_engine_from_16_threads() {
+        let auto = Values { workers: 0, async_compute: false };
+        let five = Values { workers: 5, async_compute: true };
+        // 8 and 12: 7800X3D with SMT off, six-core parts. 24: 7900X3D. 32: 7950X3D.
+        for (threads, want) in [(8, five), (12, five), (15, five), (16, auto), (24, auto), (32, auto)] {
+            let info = cpu("AMD X3D", Some(false), threads);
+            let choice = auto_choice(&info);
+            assert_eq!((choice.profile, choice.values), (Some("x3d"), want), "{threads}");
+            assert_eq!(resolve("x3d", &info), Some(want), "{threads}");
+            let shown = profiles(&info).into_iter().find(|p| p.id == "x3d").unwrap();
+            assert_eq!(shown.values(), want, "{threads}");
+        }
+        let reason = auto_choice(&cpu("AMD X3D", Some(false), 16)).reason;
+        assert!(reason.contains("Auto Subrender Workers, Async Compute Off"), "{reason}");
+    }
+
+    #[test]
+    fn an_x3d_with_one_thread_to_a_core_may_have_smt_off() {
+        let off = |name: &str, cores, logical, guest| smt_off(Some(name), Some(Threads { cores, logical }), guest);
+        let x3d = "AMD Ryzen 7 7800X3D 8-Core Processor";
+        assert_eq!(off(x3d, 8, 8, false), Some(Threads { cores: 8, logical: 8 }));
+        assert_eq!(off("AMD Ryzen 9 9950X3D 16-Core Processor", 16, 16, false), Some(Threads { cores: 16, logical: 16 }));
+        for model in X3D_WITH_SMT {
+            assert!(is_x3d(model) && off(&format!("AMD Ryzen 7 {model} 8-Core Processor"), 8, 8, false).is_some(), "{model}");
+        }
+        // SMT on, also where Windows is told to use only some of the threads.
+        assert_eq!(off(x3d, 8, 16, false), None);
+        assert_eq!(off(x3d, 4, 8, false), None);
+        assert_eq!(off(x3d, 5, 9, false), None);
+        // One processor alone says nothing, and a virtual machine has the threads it was given.
+        assert_eq!(off(x3d, 1, 1, false), None);
+        assert_eq!(off(x3d, 8, 8, true), None);
+        // Without SMT from the factory, not an X3D, or a model nobody listed.
+        for name in ["AMD Ryzen 5 7500F 6-Core Processor", "AMD Ryzen 5 3500X 6-Core Processor", "Intel(R) Core(TM) i7-9700K CPU @ 3.60GHz", "AMD Ryzen 7 1234X3D"] {
+            assert_eq!(off(name, 6, 6, false), None, "{name}");
+        }
+        assert_eq!(smt_off(None, Some(Threads { cores: 8, logical: 8 }), false), None);
+        assert_eq!(smt_off(Some(x3d), None, false), None);
+    }
+
+    #[test]
+    fn the_pcs_own_windows_on_hyper_v_is_not_a_virtual_machine() {
+        assert!(!is_guest(b"Microsoft Hv", 0x2bb9ff), "memory integrity or Hyper-V on");
+        assert!(is_guest(b"Microsoft Hv", 0x2bb9fe));
+        assert!(is_guest(b"VMwareVMware", 0x1) && is_guest(b"KVMKVMKVM\0\0\0", 0));
+    }
+
+    #[test]
+    fn cores_are_counted_with_their_threads_and_classes() {
+        let core = |class, threads| Core { class, threads };
+        assert_eq!(threads_of(&[core(0, 2); 8]), Some(Threads { cores: 8, logical: 16 }));
+        assert_eq!(threads_of(&[core(0, 1); 8]), Some(Threads { cores: 8, logical: 8 }));
+        assert_eq!((threads_of(&[]), hybrid(&[])), (None, None));
+        assert_eq!(hybrid(&[core(0, 2); 8]), Some(false));
+        assert_eq!(hybrid(&[core(1, 2), core(1, 2), core(0, 1)]), Some(true));
     }
 
     #[test]
@@ -328,5 +486,11 @@ mod tests {
     fn detection_does_not_panic() {
         let info = detect();
         assert!(info.logical_cores >= 1);
+        #[cfg(windows)]
+        {
+            let threads = threads_of(&cores()).expect("Windows names its cores");
+            assert!(threads.cores >= 1 && threads.logical >= threads.cores.max(info.logical_cores), "{threads:?}");
+            println!("{info:?} {threads:?} guest={} tip={:?}", guest(), smt_tip(&info));
+        }
     }
 }

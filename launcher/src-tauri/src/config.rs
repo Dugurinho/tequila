@@ -9,16 +9,30 @@ use serde::{Deserialize, Serialize};
 use crate::settings::{self, DEFAULT, SETTINGS};
 
 pub const GAME_EXE: &str = "game_scarlett_master.exe";
-/// The game as a Windows program of its own (`native.rs`), or the console's program run by `tequila.exe`.
-/// The words `LARP_ENGINE` takes.
+/// The game as a Windows program of its own (`native.rs`), the only version since 2.0. Saved all the same, and told to
+/// `tequila.exe`: an older release, which the player may go back to, chooses by it.
 pub const ENGINE_NATIVE: &str = "native";
+/// The console's program run by `tequila.exe`, in releases up to 2.0.0-legacy. Old profiles and logs name it.
 pub const ENGINE_CLASSIC: &str = "classic";
-/// What new profiles, and those from before the choice, start with.
-pub const DEFAULT_ENGINE: &str = ENGINE_CLASSIC;
 
 /// LARP_BINDINGS_COMPAT=0 restores strict parsing without changing the player's bindings.
 pub fn third_party_bindings() -> bool {
     !env::var("LARP_BINDINGS_COMPAT").is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+}
+
+/// The Fast-Stream Cache of the native version: off, at most so many GB, or all of the game's textures.
+pub const GDEFLATE_CACHE_OFF: &str = "off";
+pub const GDEFLATE_CACHE_MODES: [&str; 5] = [GDEFLATE_CACHE_OFF, "8gb", "16gb", "32gb", "full"];
+
+/// What `LARP_PC_GDEFLATE_GB` is for a mode: the cap in GB, or `full`. `None`: the cache is off.
+pub fn gdeflate_cache_gb(mode: &str) -> Option<&'static str> {
+    match mode {
+        "8gb" => Some("8"),
+        "16gb" => Some("16"),
+        "32gb" => Some("32"),
+        "full" => Some("full"),
+        _ => None,
+    }
 }
 
 /// What DLSS Frame Generation is told of the camera, in the words `LARP_FG_CAMERA` takes: the game's own, or one that
@@ -30,6 +44,12 @@ pub const FG_CAMERA_PROJECTION: &str = "projection";
 /// screen's refresh, or so many a second.
 pub const FRAME_CAP_OFF: &str = "off";
 pub const FRAME_CAPS: [&str; 10] = [FRAME_CAP_OFF, "auto", "30", "60", "90", "120", "144", "165", "180", "240"];
+
+/// One of [`FRAME_CAPS`], or a whole number of the player's own: both engines take any rate from 10 to 1000.
+fn frame_cap_supported(value: &str) -> bool {
+    let own = value.parse::<u32>().is_ok_and(|rate| (10..=1000).contains(&rate) && rate.to_string() == value);
+    own || FRAME_CAPS.contains(&value)
+}
 /// The engines of the DLSS INT8 package's frame generation, in the words `LARP_DLSS_INT8_FG_ENGINE` takes.
 pub const FG_ENGINE_DLSS: &str = "dlss";
 pub const FG_ENGINE_XESS: &str = "xess";
@@ -57,8 +77,19 @@ pub struct Paths {
     pub larp_exe: PathBuf,
     pub data_dir: PathBuf,
     pub cache_dir: PathBuf,
+    pub fast_stream_dir: PathBuf,
     pub bindings: PathBuf,
     pub shader_replace: PathBuf,
+}
+
+/// Active directory for the Native DirectStorage Fast-Stream Cache:
+/// custom `fast_stream_dir` when configured, else `<cache_dir>/gdeflate`.
+pub fn fast_stream_folder(paths: &Paths) -> PathBuf {
+    if !paths.fast_stream_dir.as_os_str().is_empty() {
+        paths.fast_stream_dir.clone()
+    } else {
+        paths.cache_dir.join("gdeflate")
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
@@ -66,8 +97,10 @@ pub struct Paths {
 // numeric import field and named modes into a single wire value.
 #[serde(remote = "Self", default, rename_all = "camelCase")]
 pub struct LaunchOptions {
-    /// Which version of the game Play starts: [`ENGINE_NATIVE`] or [`ENGINE_CLASSIC`].
+    /// Which version of the game Play starts: [`ENGINE_NATIVE`], the only one there is.
     pub engine: String,
+    /// The saved profile played the classic version, which is gone: the page says so once.
+    pub left_classic: bool,
     pub console: String,
     pub resolution: String,
     /// Target monitor index (`"default"` or `"1"`..=`"16"`, passed via `LARP_DISPLAY`).
@@ -84,12 +117,17 @@ pub struct LaunchOptions {
     #[serde(default)]
     pub prewarm_reviewed: bool,
     pub rain_barriers: Option<String>,
-    /// Classic AMD RX 6000 (RDNA 2) foliage outline fix (`LARP_KILLS_GO_ON=all`, adapted from zadyma / mati Classic).
+    /// AMD RX 6000 (RDNA 2) foliage outline fix for Classic and Native (`LARP_KILLS_GO_ON=all`, adapted from zadyma / mati Classic).
     /// Off by default leaves `LARP_KILLS_GO_ON` unset so non-RX-6000 AMD cards keep 0.8's built-in default.
     pub amd_foliage_fix: bool,
+    /// Native's finer hair with DLSS and DLAA (`LARP_PC_RENDER_HAIR`). On by default; off passes `0` to Prepare Shaders and Play alike.
+    pub fine_hair: bool,
     /// Native AMD RX 6000, 7000 and selected 9000 ray-tracing shadow fixes (`LARP_RDNA2_BENT_CONES`, `LARP_RDNA2_NIGHT_SHADOWS`).
     /// On by default; when off, passes `=0` for both variables so Native runs the unpatched pack shaders.
     pub rdna2_shadow_fix: bool,
+    /// Native's early trimming of textures when the card runs short (`LARP_MEMORY_GOVERNOR`). Off by default on every card; off passes `watch`,
+    /// which still finds memory that Windows keeps off the card.
+    pub memory_governor: bool,
     /// Experimental Native features, validated only on a Radeon RX 6800.
     pub fsr_fg_motion: bool,
     /// Off by default: it turns off async compute, which can cost frames.
@@ -99,6 +137,8 @@ pub struct LaunchOptions {
     pub dlss_preset: String,
     pub rr_preset: String,
     pub dlss_int8: String,
+    /// Water of its own in Ray Reconstruction's inputs (`LARP_RR_WATER=1`), both engines. Off by default.
+    pub rr_water: bool,
     /// What the DLSS INT8 package makes the pictures between two with (`LARP_DLSS_INT8_FG_ENGINE`):
     /// [`FG_ENGINE_DLSS`], as it always did, or [`FG_ENGINE_XESS`]. Missing in older files: DLSS.
     pub dlss_int8_fg_engine: String,
@@ -110,6 +150,10 @@ pub struct LaunchOptions {
     /// Native's Fog and smoke filter (`LARP_FOG_FILTER`), off by itself. `default`: never switched here, so
     /// the game's F1 menu decides; `on` and `off` go before what that menu keeps.
     pub fog_filter: String,
+    /// Stricter pacing of streamed textures in Native (`LARP_PC_TURN_SMOOTH=1`). Off leaves the variable unset, never `0`: that has no end to waiting.
+    pub smooth_turns: bool,
+    /// Native's filling of gaps at camera cuts with DLSS frame generation (`LARP_PC_FG_FILL_GAPS=1`), unset when off.
+    pub fg_fill_gaps: bool,
     // The profile importer constructs and reads this numeric override directly.
     // Both forms share one JSON key and only one value reaches the engine.
     #[serde(skip)]
@@ -154,6 +198,9 @@ pub struct LaunchOptions {
     /// Cars and pedestrians enter ray-traced reflections from farther away (`LARP_RT_FAR_OBJECTS`). Opt-in, native only.
     #[serde(default)]
     pub rt_far_objects: bool,
+    /// The native version draws and loads as far and as fine as the game itself does, not more (`CONSOLE_DETAIL` in process.rs). Off by default, native only.
+    #[serde(default)]
+    pub console_detail: bool,
     /// The dynamic weather fix (`LARP_WEATHER_FIX`), on by default from 0.4.4.
     pub weather_fix: bool,
     /// Opt-in sharp sun (CSM) and nighttime local shadows (`LARP_SHADOW_FIX=1`, Peacerabbit).
@@ -173,10 +220,19 @@ pub struct LaunchOptions {
     pub pad_menu_chord: String,
     pub ds_triggers: bool,
     pub ds_trigger_strength: String,
+    /// `ps5` (the game's own effects) or `enhanced` (`LARP_DS_TRIGGER_STYLE`).
+    pub ds_trigger_style: String,
+    /// `off`, `normal` or `strong` (`LARP_DS_ROAD_FEEL`).
+    pub ds_road_feel: String,
+    /// At how many percent of its way a trigger of any pad counts as pulled whole (`LARP_TRIGGER_FULL_AT=left,right`).
+    pub trigger_full_left: String,
+    pub trigger_full_right: String,
     pub ds_lightbar: String,
     pub xbox_led: String,
     /// Off stops the Xbox trigger motors alone (`LARP_IMPULSE_TRIGGERS=0`); grip rumble stays.
     pub xbox_triggers: bool,
+    /// Hits taken and the car's door in the grips; off is `LARP_DS_KNOCKS=0`.
+    pub ds_knocks: bool,
     pub ds_haptics: bool,
     /// What plays on the DualSense's own speaker: "off", "police" (the police radio alone) or "all".
     #[serde(deserialize_with = "ds_speaker_choice")]
@@ -185,29 +241,60 @@ pub struct LaunchOptions {
     /// opt-in default. Missing in 0.6.0 files: checked once by [`review_ds_speaker`].
     #[serde(default)]
     pub ds_speaker_reviewed: bool,
+    /// Voices of phone calls on the DualSense's speaker too, with `ds_speaker` "all" (`LARP_DS_PHONE_CALLS=1`, native). Opt-in.
+    #[serde(default)]
+    pub ds_phone_calls: bool,
+    /// "Better car feeling": what the car does, in the DualSense's triggers (`LARP_DS_CAR_FEEL=1`, native). Opt-in.
+    #[serde(default)]
+    pub ds_car_feel: bool,
     pub ds_ps5_feel: String,
     pub ds_haptics_gain_db: Option<i32>,
     pub ds_speaker_gain_db: Option<i32>,
     pub ds_haptics_log: bool,
     pub dstorage_cache_gb: Option<u64>,
+    /// Native's Fast-Stream Cache, one of [`GDEFLATE_CACHE_MODES`] (`LARP_PC_GDEFLATE_CACHE`, `LARP_PC_GDEFLATE_GB`). Off by default.
+    pub gdeflate_cache_mode: String,
+    /// Native's repairs of the game's scripts while they are loaded (`LARP_PC_SCRIPT_FIXES`, `LARP_PC_SCRIPT_TIME_FIX`). Opt-in.
+    pub script_fixes: bool,
+    /// Native waits for a frame rate limit before the game reads its input (`LARP_PC_PREINPUT_PACE`). Opt-in.
+    pub preinput_pacing: bool,
+    /// Native makes its device through AMD's own library, where the player has put one (`LARP_PC_AMD_AGS`). Opt-in, AMD cards only.
+    pub amd_ags: bool,
     pub use_mfg_unlocker: bool,
     pub mfg_unlocker: PathBuf,
     /// The MFG Unlocker makes its pictures with Intel's XeSS ("XeMFG standalone", `xemfg.rs`). Off by default.
     pub xemfg_standalone: bool,
+    /// The `3x` or `4x` of Frame Generation that the launcher holds at 2x while XeMFG is on, for the time after it.
+    pub fg_before_xemfg: String,
+    /// Frame Generation as it was when it and OptiScaler's multiplier were last alike (`optiscaler-multiplier.js`).
+    pub fg_with_optiscaler: String,
     /// OptiScaler v10 + `dlssg-to-xefg` + Intel XeSS Multi-Frame Generation (2x–6x) for RTX 20/30 (`optiscaler_xefg.rs`).
     /// Mutually exclusive with MFG-Unlocker and XeMFG standalone. Off by default.
     pub optiscaler_xefg: bool,
     /// Chosen multiplier for OptiScaler + `dlssg-to-xefg` (2..=6).
     pub optiscaler_xefg_multiplier: u32,
+    /// OptiScaler-F5 in OptiScaler's place, with its DLSS 5 Neural Rendering instead of the engine's own. Off by default.
+    pub optiscaler_f5: bool,
+    /// What OptiScaler makes them from: one of `optiscaler_xefg::Input`'s names. Missing in files from before 1.2.0-rc3:
+    /// what the game's DLSS asks NVIDIA's library for.
+    pub optiscaler_fg_input: String,
+    /// What makes the frames behind OptiScaler: one of `optiscaler_xefg::Output`'s names. Missing in files from before
+    /// 1.2.0-rc3: XeSS. One that does not work on the card is kept, and a start takes XeSS.
+    pub optiscaler_fg_output: String,
     /// [`FG_CAMERA_REAL`] or [`FG_CAMERA_PROJECTION`]. Missing in files from before 0.7.0: real.
     pub fg_camera: String,
-    /// One of [`FRAME_CAPS`]. Missing in files from before 0.8.2-rc5: off.
+    /// One of [`FRAME_CAPS`], or a whole number from 10 to 1000. Missing in files from before 0.8.2-rc5: off.
     pub frame_cap: String,
+    /// What the native engine writes down of a session.
+    pub journal: crate::journal::Journal,
     /// The Debug tab's text ([`crate::debug_vars`]), one variable to a line.
     pub debug_vars: String,
-    /// Updates may also be the dev and release-candidate builds of [`crate::updater::DEV_REPO`]. On by default,
-    /// also for files from before the option. Off: that repository is not asked at all.
+    /// Updates may also be the dev and release-candidate builds of [`crate::updater::DEV_REPO`]. Opt-in. Off: no
+    /// update is offered from that repository, and only the version menu lists its builds.
     pub allow_dev_updates: bool,
+    /// Missing in older files, which had it on by default: those are switched off once by [`review_dev_updates`].
+    #[serde(default)]
+    pub dev_updates_reviewed: bool,
 }
 
 fn deserialize_mip_bias<'de, D: serde::Deserializer<'de>>(input: D) -> Result<String, D::Error> {
@@ -292,7 +379,8 @@ impl Default for LaunchOptions {
     fn default() -> Self {
         let amd = crate::settings::amd_gpu();
         Self {
-            engine: DEFAULT_ENGINE.into(),
+            engine: ENGINE_NATIVE.into(),
+            left_classic: false,
             console: default_console().into(),
             resolution: DEFAULT.into(),
             display: DEFAULT.into(),
@@ -306,7 +394,9 @@ impl Default for LaunchOptions {
             prewarm_reviewed: true,
             rain_barriers: None,
             amd_foliage_fix: false,
+            fine_hair: true,
             rdna2_shadow_fix: true,
+            memory_governor: false,
             fsr_fg_motion: amd,
             water_sparkles: false,
             ultimate_edition: false,
@@ -314,10 +404,13 @@ impl Default for LaunchOptions {
             dlss_preset: DEFAULT.into(),
             rr_preset: DEFAULT.into(),
             dlss_int8: "off".into(),
+            rr_water: false,
             dlss_int8_fg_engine: FG_ENGINE_DLSS.into(),
             rt: "hardware".into(),
             rr_force: false,
             fog_filter: DEFAULT.into(),
+            smooth_turns: false,
+            fg_fill_gaps: false,
             mip_bias: None,
             mip_bias_mode: "stable".into(),
             prepare_mode: "fast".into(),
@@ -339,6 +432,7 @@ impl Default for LaunchOptions {
             steady_light: false,
             steady_light_reviewed: true,
             rt_far_objects: false,
+            console_detail: false,
             weather_fix: true,
             sharp_shadows: false,
             weather_fix_reviewed: true,
@@ -347,26 +441,44 @@ impl Default for LaunchOptions {
             pad_menu_chord: String::new(),
             ds_triggers: true,
             ds_trigger_strength: "strong".into(),
+            ds_trigger_style: "enhanced".into(),
+            ds_road_feel: "normal".into(),
+            trigger_full_left: "100".into(),
+            trigger_full_right: "100".into(),
             ds_lightbar: "dynamic".into(),
             xbox_led: "auto".into(),
             xbox_triggers: true,
+            ds_knocks: true,
             ds_haptics: true,
             ds_speaker: "off".into(),
             ds_speaker_reviewed: true,
+            ds_phone_calls: false,
+            ds_car_feel: false,
             ds_ps5_feel: "auto".into(),
             ds_haptics_gain_db: None,
             ds_speaker_gain_db: None,
             ds_haptics_log: false,
             dstorage_cache_gb: None,
+            gdeflate_cache_mode: GDEFLATE_CACHE_OFF.into(),
+            script_fixes: false,
+            preinput_pacing: false,
+            amd_ags: false,
             use_mfg_unlocker: true,
             mfg_unlocker: PathBuf::new(),
             xemfg_standalone: false,
+            fg_before_xemfg: String::new(),
+            fg_with_optiscaler: String::new(),
             optiscaler_xefg: false,
             optiscaler_xefg_multiplier: crate::optiscaler_xefg::DEFAULT_MULTIPLIER,
+            optiscaler_f5: false,
+            optiscaler_fg_input: crate::optiscaler_xefg::Input::default().name().into(),
+            optiscaler_fg_output: crate::optiscaler_xefg::Output::default().name().into(),
             fg_camera: FG_CAMERA_REAL.into(),
             frame_cap: FRAME_CAP_OFF.into(),
+            journal: Default::default(),
             debug_vars: String::new(),
-            allow_dev_updates: true,
+            allow_dev_updates: false,
+            dev_updates_reviewed: true,
         }
     }
 }
@@ -497,6 +609,7 @@ impl Config {
                 data_dir,
                 bindings,
                 cache_dir: from_env("LARP_CACHE_DIR").unwrap_or_else(|| base.join("cache")),
+                fast_stream_dir: from_env("LARP_PC_GDEFLATE_DIR").unwrap_or_default(),
                 shader_replace: from_env("LARP_SHADER_REPLACE").unwrap_or_default(),
             },
             ..Self::default()
@@ -579,6 +692,15 @@ impl Config {
                     }
                     dirty = true;
                 }
+                if !config.launch.dev_updates_reviewed {
+                    if review_dev_updates(&mut config.launch) {
+                        eprintln!(
+                            "launcher: dev updates turned off: older profiles saved them on by default; they are \
+                             now opt-in and can be turned back on in Settings"
+                        );
+                    }
+                    dirty = true;
+                }
                 if !config.launch.console_reviewed {
                     if review_console(&mut config.launch, crate::settings::detected_vram()) {
                         eprintln!(
@@ -606,6 +728,10 @@ impl Config {
                 if config.launch.cpu_profile == crate::cpu_profile::RETIRED_HYBRID_LARGE {
                     config.launch.cpu_profile = "hybrid".into();
                     dirty = true;
+                }
+                if config.launch.engine == ENGINE_CLASSIC {
+                    eprintln!("launcher: this profile played the classic version, which 2.0.0-legacy was the last to have: it plays the native one now");
+                    config.launch.left_classic = true;
                 }
                 dirty |= config.repair_values();
                 if config.launch.drop_idle_card_budget(crate::settings::detected_vram) {
@@ -726,13 +852,27 @@ impl Config {
             launch.fog_filter = defaults.fog_filter;
         }
         if !dlss_int8_supported(&launch.dlss_int8) {
-            launch.dlss_int8 = defaults.dlss_int8;
+            launch.dlss_int8 = defaults.dlss_int8.clone();
         }
         if !fg_engine_supported(&launch.dlss_int8_fg_engine) {
             launch.dlss_int8_fg_engine = defaults.dlss_int8_fg_engine;
         }
         if !crate::optiscaler_xefg::valid_multiplier(launch.optiscaler_xefg_multiplier) {
             launch.optiscaler_xefg_multiplier = defaults.optiscaler_xefg_multiplier;
+        }
+        // (Test builds of 1.2.0-rc3 had the two in one: "Intel XeSS FG (Streamline)".)
+        if launch.optiscaler_fg_output == "xefg" {
+            launch.optiscaler_fg_input = crate::optiscaler_xefg::Input::Streamline.name().into();
+            launch.optiscaler_fg_output = crate::optiscaler_xefg::Output::Xess.name().into();
+        }
+        if crate::optiscaler_xefg::Input::named(&launch.optiscaler_fg_input).is_none() {
+            launch.optiscaler_fg_input = defaults.optiscaler_fg_input;
+        }
+        if crate::optiscaler_xefg::Output::named(&launch.optiscaler_fg_output).is_none() {
+            launch.optiscaler_fg_output = defaults.optiscaler_fg_output;
+        }
+        if launch.optiscaler_xefg && launch.dlss_int8 != "off" {
+            launch.dlss_int8 = defaults.dlss_int8;
         }
         if !prepare_mode_supported(&launch.prepare_mode) {
             launch.prepare_mode = defaults.prepare_mode;
@@ -746,9 +886,10 @@ impl Config {
         if !fg_camera_supported(&launch.fg_camera) {
             launch.fg_camera = defaults.fg_camera;
         }
-        if !FRAME_CAPS.contains(&launch.frame_cap.as_str()) {
+        if !frame_cap_supported(&launch.frame_cap) {
             launch.frame_cap = defaults.frame_cap;
         }
+        launch.journal.tidy();
         if !TROPHY_SIZES.contains(&launch.trophy_size.as_str()) {
             launch.trophy_size = defaults.trophy_size;
         }
@@ -766,6 +907,9 @@ impl Config {
             *budget = budget.filter(|&amount| budget_mb_supported(amount));
         }
         launch.dstorage_cache_gb = launch.dstorage_cache_gb.filter(|&amount| dstorage_supported(amount));
+        if !GDEFLATE_CACHE_MODES.contains(&launch.gdeflate_cache_mode.as_str()) {
+            launch.gdeflate_cache_mode = defaults.gdeflate_cache_mode;
+        }
         if !theme_preset_supported(&self.theme.preset) {
             self.theme.preset = Theme::default().preset;
         }
@@ -773,12 +917,18 @@ impl Config {
         if !language_supported(&self.language) {
             self.language.clear();
         }
+        if !discord_client_id_supported(&self.discord.client_id) {
+            self.discord.client_id.clear();
+        }
+        if !discord_config_url_supported(&self.discord.config_url) {
+            self.discord.config_url.clear();
+        }
         *self != before
     }
 
     pub fn validate(&self) -> Result<()> {
         let options = &self.launch;
-        ensure!(engine_supported(&options.engine), "Choose a game engine");
+        ensure!(engine_supported(&options.engine), "Only the native version can be played");
         ensure!(console_supported(&options.console), "Choose a console");
         ensure!(resolution_supported(&options.resolution), "Choose a supported resolution");
         ensure!(display_supported(&options.display), "Choose Default or a monitor from 1 to 16");
@@ -790,6 +940,18 @@ impl Config {
         ensure!(
             crate::optiscaler_xefg::valid_multiplier(options.optiscaler_xefg_multiplier),
             "Choose an OptiScaler XeFG multiplier between 2x and 6x"
+        );
+        ensure!(
+            crate::optiscaler_xefg::Input::named(&options.optiscaler_fg_input).is_some(),
+            "Choose a supported OptiScaler FG Input"
+        );
+        ensure!(
+            crate::optiscaler_xefg::Output::named(&options.optiscaler_fg_output).is_some(),
+            "Choose a supported OptiScaler FG Output"
+        );
+        ensure!(
+            !(options.optiscaler_xefg && options.dlss_int8 != "off"),
+            "OptiScaler + dlssg-to-xefg MFG cannot be used together with DLSS INT8 Acceleration"
         );
         ensure!(
             matches!(options.rt.as_str(), "hardware" | "off"),
@@ -811,7 +973,7 @@ impl Config {
             "Choose a supported CPU profile"
         );
         ensure!(fg_camera_supported(&options.fg_camera), "Choose a supported Frame Generation camera");
-        ensure!(FRAME_CAPS.contains(&options.frame_cap.as_str()), "Choose a supported total FPS cap");
+        ensure!(frame_cap_supported(&options.frame_cap), "Choose a supported total FPS cap");
         ensure!(pad_chord(&options.pad_menu_chord).is_some(), "Choose controller buttons for the menu combination");
         ensure!(
             TROPHY_SIZES.contains(&options.trophy_size.as_str())
@@ -833,21 +995,21 @@ impl Config {
             options.dstorage_cache_gb.is_none_or(dstorage_supported),
             "DirectStorage cache cap is too large"
         );
+        ensure!(
+            GDEFLATE_CACHE_MODES.contains(&options.gdeflate_cache_mode.as_str()),
+            "Choose a supported size for the Fast-Stream Cache"
+        );
         ensure!(theme_preset_supported(&self.theme.preset), "Unknown theme");
         for (key, value) in &self.theme.colors {
             ensure!(theme_color_supported(key, value), "Invalid theme color {key}");
         }
         ensure!(language_supported(&self.language), "Unknown language");
-        let client_id = self.discord.client_id.trim();
         ensure!(
-            client_id.is_empty()
-                || ((10..=24).contains(&client_id.len())
-                    && client_id.bytes().all(|b| b.is_ascii_digit())),
+            discord_client_id_supported(&self.discord.client_id),
             "Discord Application ID must be digits only (10–24 characters) or blank"
         );
-        let config_url = self.discord.config_url.trim();
         ensure!(
-            config_url.is_empty() || config_url.starts_with("https://"),
+            discord_config_url_supported(&self.discord.config_url),
             "Discord RPC config URL must use https:// or be blank"
         );
         Ok(())
@@ -856,8 +1018,18 @@ impl Config {
 
 // The values `Config::validate` takes, and `Config::repair_values` keeps.
 
+fn discord_client_id_supported(id: &str) -> bool {
+    let id = id.trim();
+    id.is_empty() || ((10..=24).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_digit()))
+}
+
+fn discord_config_url_supported(url: &str) -> bool {
+    let url = url.trim();
+    url.is_empty() || url.starts_with("https://")
+}
+
 fn engine_supported(engine: &str) -> bool {
-    matches!(engine, ENGINE_NATIVE | ENGINE_CLASSIC)
+    engine == ENGINE_NATIVE
 }
 
 fn fg_camera_supported(value: &str) -> bool {
@@ -1097,6 +1269,11 @@ pub fn validate_path(key: &str, path: &Path) -> Result<()> {
         "cacheDir" => {
             writable_dir(path)?;
         }
+        "fastStreamDir" => {
+            if !path.as_os_str().is_empty() {
+                writable_dir(path)?;
+            }
+        }
         "shaderReplace" => {
             ensure!(
                 path.as_os_str().is_empty() || absolute(path)?.is_dir(),
@@ -1190,15 +1367,17 @@ pub fn migrate_vk_cache_dir(paths: &mut Paths, base: &Path) -> bool {
 
 pub const VK_PROFILE_DIR: &str = "app.skuza.vodka";
 
-/// One-time check of profiles written before 0.3.0. Tequila 0.2.0 saved 8
-/// subrender workers by default, indistinguishable from a choice; with async
-/// compute requested, 1 render + 8x2 contexts exceed the title's 12 and its
-/// async compute queue is switched off without a word. Such a profile goes to
-/// Auto (5 with async compute, 8 when the game's own async compute is off).
+/// One-time check of Classic profiles written before 0.3.0. Tequila 0.2.0 saved 8
+/// subrender workers by default, indistinguishable from a choice; in Classic with
+/// async compute requested, 1 render + 8x2 contexts exceed the title's 12 and its
+/// async compute queue is switched off without a word. Such a Classic profile goes
+/// to Auto (5 with async compute, 8 when the game's own async compute is off).
+/// Native lends async compute contexts on discrete GPUs (`engine/beside.rs`), so
+/// Native profiles keep their explicit worker count intact.
 /// Returns whether the count changed. A later explicit choice is kept.
 fn review_workers(launch: &mut LaunchOptions) -> bool {
     launch.workers_reviewed = true;
-    if launch.subrender_workers > 5 && launch.async_compute {
+    if launch.engine != "native" && launch.subrender_workers > 5 && launch.async_compute {
         launch.subrender_workers = 0;
         return true;
     }
@@ -1234,6 +1413,15 @@ fn review_steady_light(launch: &mut LaunchOptions) -> bool {
     launch.steady_light_reviewed = true;
     let changed = launch.steady_light;
     launch.steady_light = false;
+    changed
+}
+
+/// Dev updates were on by default up to 1.0.1-rc2, and saved so for everybody. Switch them off once on upgrade;
+/// a later choice to turn them back on is kept.
+fn review_dev_updates(launch: &mut LaunchOptions) -> bool {
+    launch.dev_updates_reviewed = true;
+    let changed = launch.allow_dev_updates;
+    launch.allow_dev_updates = false;
     changed
 }
 
@@ -1314,18 +1502,24 @@ mod tests {
     }
 
     #[test]
-    fn profiles_from_before_the_engine_choice_take_the_default() {
+    fn a_profile_that_played_classic_plays_native_and_is_told_once() {
         let old: Config = serde_json::from_str(r#"{"launch":{"console":"series-x"}}"#).unwrap();
-        assert_eq!(old.launch.engine, DEFAULT_ENGINE);
-        let mut chosen: Config = serde_json::from_str(r#"{"launch":{"engine":"native"}}"#).unwrap();
-        chosen.validate().unwrap();
-        assert!(!chosen.repair_values());
-        let kept: Config = serde_json::from_str(&serde_json::to_string(&chosen).unwrap()).unwrap();
-        assert_eq!(kept.launch.engine, ENGINE_NATIVE);
-        chosen.launch.engine = "Native".into();
-        assert!(chosen.validate().is_err());
-        assert!(chosen.repair_values());
-        assert_eq!(chosen.launch.engine, DEFAULT_ENGINE);
+        assert_eq!((old.launch.engine.as_str(), old.launch.left_classic), (ENGINE_NATIVE, false));
+        let base = tempfile::tempdir().unwrap();
+        let file = base.path().join("launcher-config.json");
+        for (saved, told) in [("classic", true), ("native", false), ("Native", false)] {
+            fs::write(&file, format!(r#"{{"launch":{{"engine":"{saved}"}}}}"#)).unwrap();
+            for start in ["first", "second"] {
+                let config = Config::load(base.path()).unwrap();
+                assert_eq!((config.launch.engine.as_str(), config.launch.left_classic), (ENGINE_NATIVE, told), "{saved}, {start} start");
+                config.validate().unwrap();
+            }
+        }
+        // The page has said it.
+        let mut config = Config::load(base.path()).unwrap();
+        config.launch.left_classic = false;
+        config.save(base.path()).unwrap();
+        assert!(!Config::load(base.path()).unwrap().launch.left_classic);
     }
 
     #[test]
@@ -1471,6 +1665,16 @@ mod tests {
     }
 
     #[test]
+    fn console_detail_is_off_in_older_files_and_kept_once_chosen() {
+        let mut old: Config = serde_json::from_str(r#"{"launch":{"rtFarObjects":true}}"#).unwrap();
+        assert!(!old.launch.console_detail && !Config::default().launch.console_detail);
+        old.launch.console_detail = true;
+        let saved = serde_json::to_string(&old).unwrap();
+        assert!(saved.contains(r#""consoleDetail":true"#));
+        assert!(serde_json::from_str::<Config>(&saved).unwrap().launch.console_detail);
+    }
+
+    #[test]
     fn cpu_profile_defaults_to_custom_and_rejects_unknown_ids() {
         // A 0.4.0 file has no cpuProfile: it stays on the manual settings.
         let mut cfg: Config =
@@ -1492,7 +1696,7 @@ mod tests {
     fn inherited_worker_counts_that_disable_async_compute_move_to_auto_once() {
         // A 0.2.0 profile: 8 saved by default, async compute on, no review marker.
         let mut old: Config =
-            serde_json::from_str(r#"{"launch":{"subrenderWorkers":8,"asyncCompute":true}}"#).unwrap();
+            serde_json::from_str(r#"{"launch":{"engine":"classic","subrenderWorkers":8,"asyncCompute":true}}"#).unwrap();
         assert!(!old.launch.workers_reviewed);
         assert!(review_workers(&mut old.launch));
         assert_eq!((old.launch.subrender_workers, old.launch.workers_reviewed), (0, true));
@@ -1505,6 +1709,13 @@ mod tests {
             assert!(!review_workers(&mut l.launch));
             assert_eq!(l.launch.subrender_workers, workers);
         }
+        // Native lends async contexts on discrete GPUs, so 8 + async_compute stays intact.
+        let mut native_cfg: Config = serde_json::from_str(
+            r#"{"launch":{"engine":"native","subrenderWorkers":8,"asyncCompute":true}}"#,
+        )
+        .unwrap();
+        assert!(!review_workers(&mut native_cfg.launch));
+        assert_eq!((native_cfg.launch.subrender_workers, native_cfg.launch.workers_reviewed), (8, true));
         // New profiles are reviewed already: a later explicit 8 is the user's choice.
         let mut new: Config = serde_json::from_str(r#"{"launch":{}}"#).unwrap();
         new.launch.workers_reviewed = LaunchOptions::default().workers_reviewed;
@@ -1531,14 +1742,16 @@ mod tests {
         // An older file has no frameCap.
         let mut config: Config = serde_json::from_str(r#"{"launch":{"useMfgUnlocker":true}}"#).unwrap();
         assert_eq!(config.launch.frame_cap, FRAME_CAP_OFF);
-        for cap in FRAME_CAPS {
+        for cap in FRAME_CAPS.into_iter().chain(["10", "33", "35", "50", "115", "1000"]) {
             config.launch.frame_cap = cap.into();
             config.validate().unwrap();
             let saved = serde_json::to_string(&config).unwrap();
             assert_eq!(serde_json::from_str::<Config>(&saved).unwrap().launch.frame_cap, cap, "{saved}");
         }
-        config.launch.frame_cap = "5".into();
-        assert_eq!(config.validate().unwrap_err().to_string(), "Choose a supported total FPS cap");
+        for no in ["5", "9", "1001", "33.5", "033", "+33", " 33", "-35", "fast", ""] {
+            config.launch.frame_cap = no.into();
+            assert_eq!(config.validate().unwrap_err().to_string(), "Choose a supported total FPS cap", "{no:?}");
+        }
     }
 
     #[test]
@@ -1600,17 +1813,87 @@ mod tests {
     }
 
     #[test]
+    fn optiscaler_xefg_and_dlss_int8_are_mutually_exclusive() {
+        let mut config = Config::default();
+        config.launch.optiscaler_xefg = true;
+        config.launch.dlss_int8 = "auto-precision".into();
+        assert_eq!(
+            config.validate().unwrap_err().to_string(),
+            "OptiScaler + dlssg-to-xefg MFG cannot be used together with DLSS INT8 Acceleration"
+        );
+        assert!(config.repair_values());
+        assert!(config.launch.optiscaler_xefg);
+        assert_eq!(config.launch.dlss_int8, "off");
+        config.validate().unwrap();
+    }
+
+    #[test]
+    fn optiscalers_output_is_xess_until_another_is_chosen() {
+        let old: Config = serde_json::from_str(r#"{"launch":{"optiscalerXefg":true,"optiscalerXefgMultiplier":4,"optiscalerF5":true}}"#).unwrap();
+        assert_eq!(old.launch.optiscaler_fg_output, "xess");
+        old.validate().unwrap();
+        for output in crate::optiscaler_xefg::Output::ALL {
+            let mut config = old.clone();
+            config.launch.optiscaler_fg_output = output.name().into();
+            config.validate().unwrap();
+            assert!(!config.repair_values(), "{}", output.name());
+            let saved = serde_json::to_string(&config).unwrap();
+            assert!(saved.contains(&format!(r#""optiscalerFgOutput":"{}""#, output.name())), "{saved}");
+            assert_eq!(serde_json::from_str::<Config>(&saved).unwrap().launch.optiscaler_fg_output, output.name());
+        }
+        let mut wrong = old;
+        wrong.launch.optiscaler_fg_output = "nukems".into();
+        assert_eq!(wrong.validate().unwrap_err().to_string(), "Choose a supported OptiScaler FG Output");
+        assert!(wrong.repair_values());
+        assert_eq!(wrong.launch.optiscaler_fg_output, "xess");
+    }
+
+    #[test]
+    fn optiscalers_input_is_kept_and_the_streamline_choice_of_the_test_builds_goes_on() {
+        // As a test build left it: one choice for both, and all else of the mode beside it.
+        let text = r#"{"launch":{"optiscalerXefg":true,"optiscalerXefgMultiplier":3,"optiscalerF5":true,"optiscalerFgOutput":"xefg"}}"#;
+        let mut old: Config = serde_json::from_str(text).unwrap();
+        assert!(old.repair_values());
+        let launch = &old.launch;
+        assert_eq!((launch.optiscaler_fg_input.as_str(), launch.optiscaler_fg_output.as_str()), ("streamline", "xess"));
+        assert!(launch.optiscaler_xefg && launch.optiscaler_f5 && launch.optiscaler_xefg_multiplier == 3);
+        old.validate().unwrap();
+        assert!(!old.repair_values(), "once");
+        // The other choices of then mean what they did.
+        for output in ["xess", "dlss", "fsr"] {
+            let mut config: Config = serde_json::from_str(&text.replace("xefg\"}", &format!("{output}\"}}"))).unwrap();
+            assert!(!config.repair_values());
+            assert_eq!((config.launch.optiscaler_fg_input.as_str(), config.launch.optiscaler_fg_output.as_str()), ("nvngx", output));
+        }
+        for input in crate::optiscaler_xefg::Input::ALL {
+            let mut config = old.clone();
+            config.launch.optiscaler_fg_input = input.name().into();
+            config.validate().unwrap();
+            assert!(!config.repair_values());
+            let saved = serde_json::to_string(&config).unwrap();
+            assert!(saved.contains(&format!(r#""optiscalerFgInput":"{}""#, input.name())), "{saved}");
+        }
+        old.launch.optiscaler_fg_input = "fsrfg".into();
+        assert_eq!(old.validate().unwrap_err().to_string(), "Choose a supported OptiScaler FG Input");
+        assert!(old.repair_values());
+        assert_eq!(old.launch.optiscaler_fg_input, "nvngx");
+    }
+
+    #[test]
     fn frame_generation_stays_as_it_was_until_xess_is_chosen() {
         let old: Config = serde_json::from_str(r#"{"launch":{"dlssInt8":"m-int8","useMfgUnlocker":true}}"#).unwrap();
         assert_eq!((old.launch.dlss_int8_fg_engine.as_str(), old.launch.xemfg_standalone), (FG_ENGINE_DLSS, false));
+        assert_eq!(old.launch.fg_before_xemfg, "");
         let mut config = Config::default();
         assert_eq!((config.launch.dlss_int8_fg_engine.as_str(), config.launch.xemfg_standalone), (FG_ENGINE_DLSS, false));
 
         config.launch.dlss_int8_fg_engine = FG_ENGINE_XESS.into();
         config.launch.xemfg_standalone = true;
+        config.launch.fg_before_xemfg = "4x".into();
         config.validate().unwrap();
         let json = serde_json::to_string(&config).unwrap();
         assert!(json.contains(r#""dlssInt8FgEngine":"xess""#) && json.contains(r#""xemfgStandalone":true"#), "{json}");
+        assert_eq!(serde_json::from_str::<Config>(&json).unwrap().launch.fg_before_xemfg, "4x");
         assert_eq!(serde_json::from_str::<Config>(&json).unwrap(), config);
 
         config.launch.dlss_int8_fg_engine = "fsr".into();
@@ -1658,6 +1941,28 @@ mod tests {
     }
 
     #[test]
+    fn phone_calls_on_the_controller_are_opt_in_for_saved_profiles_too() {
+        assert!(!LaunchOptions::default().ds_phone_calls);
+        // Everything on the speaker, saved before there was a switch for the calls.
+        let mut config: Config =
+            serde_json::from_str(r#"{"launch":{"dsSpeaker":"all","dsSpeakerReviewed":true}}"#).unwrap();
+        assert_eq!((config.launch.ds_speaker.as_str(), config.launch.ds_phone_calls), ("all", false));
+        config.launch.ds_phone_calls = true;
+        let reloaded: Config = serde_json::from_str(&serde_json::to_string(&config).unwrap()).unwrap();
+        assert!(reloaded.launch.ds_phone_calls);
+    }
+
+    #[test]
+    fn better_car_feeling_is_opt_in_for_saved_profiles_too() {
+        assert!(!LaunchOptions::default().ds_car_feel);
+        let mut config: Config = serde_json::from_str(r#"{"launch":{"dsTriggers":true}}"#).unwrap();
+        assert!(!config.launch.ds_car_feel);
+        config.launch.ds_car_feel = true;
+        let reloaded: Config = serde_json::from_str(&serde_json::to_string(&config).unwrap()).unwrap();
+        assert!(reloaded.launch.ds_car_feel);
+    }
+
+    #[test]
     fn the_two_switches_of_the_ds_speaker_become_one_choice() {
         for (saved, choice) in [
             (r#"{"dsSpeaker":false,"dsPoliceRadio":true}"#, "off"),
@@ -1691,7 +1996,7 @@ mod tests {
             &path,
             concat!(
                 "\u{feff}",
-                r##"{"launch":{"console":"series-z","consoleReviewed":true,"resolution":"9999x9999","prepareMode":"weird","dlssPreset":"Q","dlssInt8":"m-int4","mipBias":"blurry","cpuProfile":"warp","fgCamera":"sideways","frameCap":"59.94","trophySize":"huge","trophyPlace":"middle","trophyVolume":"loudest","texturePolicy":"tiny","rainBarriers":"on","streamBudget":0,"cardBudget":18446744073709551615,"keptMipsMb":512,"dstorageCacheGb":18446744073709551615,"skipIntro":false},"theme":{"preset":"neon","colors":{"accent":"#xyzxyz","bg":"#123abc","obsolete":"#abcdef"}},"language":"de_DE; x"}"##
+                r##"{"launch":{"console":"series-z","consoleReviewed":true,"resolution":"9999x9999","prepareMode":"weird","dlssPreset":"Q","dlssInt8":"m-int4","mipBias":"blurry","cpuProfile":"warp","fgCamera":"sideways","frameCap":"59.94","trophySize":"huge","trophyPlace":"middle","trophyVolume":"loudest","texturePolicy":"tiny","rainBarriers":"on","streamBudget":0,"cardBudget":18446744073709551615,"keptMipsMb":512,"dstorageCacheGb":18446744073709551615,"skipIntro":false},"theme":{"preset":"neon","colors":{"accent":"#xyzxyz","bg":"#123abc","obsolete":"#abcdef"}},"language":"de_DE; x","discord":{"clientId":"not-an-id","configUrl":"http://plain.example/rpc.json"}}"##
             ),
         )
         .unwrap();
@@ -1714,9 +2019,10 @@ mod tests {
         assert_eq!(loaded.theme.preset, "sunset");
         assert_eq!(loaded.theme.colors.iter().collect::<Vec<_>>(), [(&"bg".to_owned(), &"#123abc".to_owned())]);
         assert_eq!(loaded.language, "");
+        assert_eq!((loaded.discord.client_id.as_str(), loaded.discord.config_url.as_str()), ("", ""));
         // The repair is in the file, and no copy was needed: the file did read.
         let text = std::fs::read_to_string(&path).unwrap();
-        for stale in ["series-z", "9999x9999", "weird", "m-int4", "blurry", "warp", "sideways", "huge", "middle", "loudest", "tiny", "18446744073709551615", "xyzxyz", "obsolete"] {
+        for stale in ["series-z", "9999x9999", "weird", "m-int4", "blurry", "warp", "sideways", "huge", "middle", "loudest", "tiny", "18446744073709551615", "xyzxyz", "obsolete", "not-an-id", "plain.example"] {
             assert!(!text.contains(stale), "{stale} left in {text}");
         }
         assert_eq!(Config::load(dir.path()).unwrap(), loaded);
@@ -1893,6 +2199,46 @@ mod tests {
     }
 
     #[test]
+    fn enginehook_options_default_off_and_round_trip() {
+        let chosen = |config: &Config| {
+            let launch = &config.launch;
+            (launch.gdeflate_cache_mode.clone(), launch.script_fixes, launch.preinput_pacing, launch.amd_ags)
+        };
+        let off = ("off".to_owned(), false, false, false);
+        assert_eq!(chosen(&Config::default()), off);
+        assert_eq!(chosen(&Config::parse_saved(br#"{"launch":{}}"#).unwrap()), off, "a profile from before has them off");
+
+        for (at, mode) in GDEFLATE_CACHE_MODES.into_iter().enumerate() {
+            let mut config = Config::default();
+            config.launch.gdeflate_cache_mode = mode.into();
+            (config.launch.script_fixes, config.launch.preinput_pacing, config.launch.amd_ags) = (at % 3 == 0, at % 3 == 1, at % 3 == 2);
+            config.validate().unwrap();
+            let json = serde_json::to_string(&config).unwrap();
+            for key in ["gdeflateCacheMode", "scriptFixes", "preinputPacing", "amdAgs"] {
+                assert!(json.contains(&format!("\"{key}\":")), "{key}: {json}");
+            }
+            let mut back = Config::parse_saved(json.as_bytes()).unwrap();
+            assert!(!back.repair_values());
+            assert_eq!(chosen(&back), chosen(&config));
+            assert_eq!(gdeflate_cache_gb(mode).is_none(), mode == GDEFLATE_CACHE_OFF);
+        }
+    }
+
+    #[test]
+    fn an_unknown_fast_stream_cache_size_is_refused_and_repaired_to_off() {
+        for wrong in ["", "64gb", "FULL", "8"] {
+            let mut config = Config::default();
+            config.launch.gdeflate_cache_mode = wrong.into();
+            config.launch.script_fixes = true;
+            assert!(config.validate().is_err(), "{wrong}");
+            assert!(config.repair_values());
+            assert_eq!(config.launch.gdeflate_cache_mode, GDEFLATE_CACHE_OFF);
+            assert!(config.launch.script_fixes, "the others stay");
+            config.validate().unwrap();
+        }
+    }
+
+    #[test]
     fn amd_foliage_fix_defaults_off_and_round_trips() {
         let old: Config = serde_json::from_str(r#"{"launch":{}}"#).unwrap();
         assert!(!old.launch.amd_foliage_fix);
@@ -1936,8 +2282,8 @@ mod tests {
     }
 
     #[test]
-    fn dev_updates_default_on_and_round_trip() {
-        assert!(Config::default().launch.allow_dev_updates);
+    fn dev_updates_default_off_and_round_trip() {
+        assert!(!Config::default().launch.allow_dev_updates);
         // Files from before the option, and from the old fork, whose switch does not carry over.
         for old in [
             r#"{}"#,
@@ -1945,7 +2291,7 @@ mod tests {
             r#"{"launch":{"includeMarcUpdates":false}}"#,
             r#"{"includeMarcUpdates":false,"launch":{"vsync":true}}"#,
         ] {
-            assert!(Config::parse_saved(old.as_bytes()).unwrap().launch.allow_dev_updates, "{old}");
+            assert!(!Config::parse_saved(old.as_bytes()).unwrap().launch.allow_dev_updates, "{old}");
         }
         // Switched off stays off.
         let off = br#"{"launch":{"allowDevUpdates":false}}"#;
@@ -1957,6 +2303,28 @@ mod tests {
             assert!(json.contains(&format!(r#""allowDevUpdates":{allow}"#)), "{json}");
             assert_eq!(Config::parse_saved(json.as_bytes()).unwrap(), config);
         }
+    }
+
+    #[test]
+    fn dev_updates_reset_to_opt_in_once_and_keep_a_later_opt_in() {
+        let dir = tempfile::tempdir().unwrap();
+        // The old default, as every launcher saved it.
+        std::fs::write(dir.path().join("launcher-config.json"), r#"{"launch":{"allowDevUpdates":true}}"#).unwrap();
+        let mut config = Config::load(dir.path()).unwrap();
+        assert!(!config.launch.allow_dev_updates && config.launch.dev_updates_reviewed);
+        // Saved at once, for the updater reads the file.
+        let saved = Config::parse_saved(&std::fs::read(dir.path().join("launcher-config.json")).unwrap()).unwrap();
+        assert!(!saved.launch.allow_dev_updates && saved.launch.dev_updates_reviewed);
+        // Turned on by the player: it stays, start after start.
+        config.launch.allow_dev_updates = true;
+        config.save(dir.path()).unwrap();
+        for _ in 0..2 {
+            assert!(Config::load(dir.path()).unwrap().launch.allow_dev_updates);
+        }
+        // A file that had it off is only marked.
+        let mut off = Config::parse_saved(br#"{"launch":{"allowDevUpdates":false}}"#).unwrap();
+        assert!(!review_dev_updates(&mut off.launch));
+        assert!(!off.launch.allow_dev_updates && off.launch.dev_updates_reviewed);
     }
 
     #[test]

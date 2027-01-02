@@ -283,6 +283,21 @@ mod tests {
     }
 
     #[test]
+    fn the_switch_for_async_compute_is_written_as_off() {
+        let s = larp_game::hooks::hooks(crate::title::BUILD).and_then(|h| h.subrender).expect("the table");
+        let site = &s.async_compute;
+        let mut piece = site.old.to_vec();
+        let base = (piece.as_mut_ptr() as usize).wrapping_sub(site.rva);
+        // SAFETY: this test's own buffer.
+        unsafe { async_compute_off(s, base) }.unwrap();
+        let (last, rest) = piece.split_last().unwrap();
+        assert_eq!((*last, rest), (0, &site.old[..site.old.len() - 1]));
+        // SAFETY: as above; already patched bytes must fail verification.
+        assert!(unsafe { async_compute_off(s, base) }.is_err());
+        assert_eq!(piece[0], site.old[0]);
+    }
+
+    #[test]
     fn clearing_reused_record_preserves_cached_cells() {
         let entry = 0x1234_5680;
         let cells: [&AtomicU64; 6] = std::array::from_fn(|n| {
@@ -414,21 +429,23 @@ mod tests {
         assert_eq!(split_workers(private, false), None);
         assert_eq!(split_workers(private, true), Some(BUILT));
         assert_eq!(split_workers(workers(Some("5"), true, true, 8, 24), true), Some(BUILT));
-        assert_eq!(split_workers(workers(None, true, true, 8, 12), true), Some(6));
+        assert_eq!(split_workers(workers(None, true, true, 8, 12), true), Some(BUILT));
+        assert_eq!(split_workers(workers(None, true, true, 8, 16), true), Some(7));
         assert_eq!(split_workers(Some(8), false), None);
         assert_eq!(split_workers(Some(8), true), Some(8));
     }
 
     #[test]
     fn lending_scales_with_the_frame_pool_and_honours_explicit_counts() {
-        for auto in [None, Some("auto"), Some(""), Some("bad")] {
-            assert_eq!([8, 12, 13, 14, 16, 24].map(|n| workers(auto, true, true, 8, n)), [6, 6, 6, 7, 7, 7].map(Some));
+        for auto in [None, Some("auto"), Some(""), Some("0"), Some("bad")] {
+            assert_eq!([8, 12, 14, 15, 16, 24].map(|n| workers(auto, true, true, 8, n)), [None, None, None, None, Some(7), Some(7)]);
             assert_eq!(workers(auto, true, false, 8, 24), None);
             assert_eq!(workers(auto, false, false, 8, 24), Some(8));
         }
         assert_eq!([Some("8"), Some(" 6 "), Some("5")].map(|asked| workers(asked, true, true, 8, 24)), [Some(8), Some(6), None]);
         assert_eq!(workers(None, true, true, 5, 24), None);
         assert_eq!(workers(None, true, true, 6, 24), Some(6));
+        assert_eq!(workers(Some("6"), true, true, 8, 12), Some(6), "an asked count holds on few processors");
         let t = &super::super::places().unwrap().subrender.unwrap().beside;
         assert_eq!(kinds(t, None, true), Some(vec![0x5c43]));
         assert_eq!(kinds(t, None, false), None);
@@ -959,9 +976,14 @@ fn default_workers(most: usize, logical_frame_threads: usize) -> Option<usize> {
     (most > BUILT && logical_frame_threads >= 16).then_some(most)
 }
 
-/// Parses `LARP_SUBRENDER_WORKERS` if set; unset, empty and `auto` are [`default_workers`].
+fn is_auto_text(text: &str) -> bool {
+    let t = text.trim();
+    t.is_empty() || t.eq_ignore_ascii_case("auto") || t == "0"
+}
+
+/// Parses `LARP_SUBRENDER_WORKERS` if set; unset, empty, `0` and `auto` are [`default_workers`].
 fn resolve_workers(asked: Option<&str>, most: usize, logical_frame_threads: usize) -> Option<usize> {
-    let Some(text) = asked.filter(|text| !text.trim().is_empty() && !text.trim().eq_ignore_ascii_case("auto")) else {
+    let Some(text) = asked.filter(|text| !is_auto_text(text)) else {
         return default_workers(most, logical_frame_threads);
     };
     match text.trim().parse::<usize>() {
@@ -986,6 +1008,7 @@ fn resolve_workers(asked: Option<&str>, most: usize, logical_frame_threads: usiz
 }
 
 /// Nerr 7.1 (GPL-3.0-or-later). The render thread leaves eleven slots for workers and loans.
+/// Below 16 logical processors the title keeps its five and lends nothing, unless a count is asked for.
 fn workers(asked: Option<&str>, asynchronous: bool, lend: bool, most: usize, logical: usize) -> Option<usize> {
     if !asynchronous || is_count(asked) {
         return resolve_workers(asked, most, logical);
@@ -993,11 +1016,11 @@ fn workers(asked: Option<&str>, asynchronous: bool, lend: bool, most: usize, log
     if !lend || most <= BUILT {
         return None;
     }
-    let count = (logical / 2).clamp(BUILT + 1, most.min(7));
-    if let Some(text) = asked.filter(|v| !v.trim().is_empty() && !v.trim().eq_ignore_ascii_case("auto")) {
-        tracing::warn!("recording threads: invalid LARP_SUBRENDER_WORKERS={text}, using {count}");
+    let count = (logical >= 16).then(|| most.min(7));
+    if let Some(text) = asked.filter(|v| !is_auto_text(v)) {
+        tracing::warn!("recording threads: invalid LARP_SUBRENDER_WORKERS={text}, using {}", count.unwrap_or(BUILT));
     }
-    Some(count)
+    count
 }
 
 fn kinds(table: &larp_game::subrender::Beside, asked: Option<&str>, discrete: bool) -> Option<Vec<u32>> {
@@ -1014,7 +1037,10 @@ fn kinds(table: &larp_game::subrender::Beside, asked: Option<&str>, discrete: bo
 }
 
 fn is_count(asked: Option<&str>) -> bool {
-    asked.is_some_and(|text| text.trim().parse::<usize>().is_ok())
+    asked.is_some_and(|text| {
+        let t = text.trim();
+        t != "0" && t.parse::<usize>().is_ok()
+    })
 }
 
 /// Whether somebody asked for a number of recording threads.
@@ -1098,10 +1124,32 @@ fn move_with(
 pub(super) unsafe fn activate(base: usize) -> Result<(), String> {
     // SAFETY: the same verified, idle image. Resolve lending before deciding which pool will split.
     unsafe { activate_prepared(base)? };
+    if active_pool().is_none() && crate::settings::value_of("async_compute_enabled") == Some(0.0)
+        && let Some(s) = larp_game::hooks::hooks(crate::title::BUILD).and_then(|h| h.subrender)
+    {
+        // Keep FORCES_SYNC false so the five-worker path does not misreport as expanded.
+        // SAFETY: verified idle image; original bytes are checked before writing.
+        match unsafe { async_compute_off(s, base) } {
+            Ok(()) => tracing::info!("recording threads: keeping the title's {BUILT}; async compute switch forced off"),
+            Err(why) => tracing::warn!("recording threads: {why}; async compute stays on"),
+        }
+    }
     if active_pool().is_none() && super::split::wanted() {
         install_split_on_built(base);
     }
     Ok(())
+}
+
+/// Forces the title's async-compute enable switch to zero at its verified write site.
+///
+/// # Safety
+/// `s` describes the verified idle image mapped at `base`.
+unsafe fn async_compute_off(s: &Subrender, base: usize) -> Result<(), String> {
+    let site = &s.async_compute;
+    let mut new = site.old.to_vec();
+    *new.last_mut().ok_or("async compute's switch: no bytes")? = 0;
+    // SAFETY: by contract; original bytes verified before patching.
+    unsafe { super::change(base, site.rva, site.old, &new, "async compute's switch") }
 }
 
 /// # Safety

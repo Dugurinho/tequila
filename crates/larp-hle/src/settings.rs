@@ -92,7 +92,7 @@ impl Opt {
             When::Now | When::Reset if !live && self.def.target.in_block() => {
                 When::Start("no hook of the condition of the settings manager's update")
             }
-            When::Reset if matches!(self.def.target, Target::Upscaler | Target::UpscalerScale) && !larp_gpu::dlss::live() => {
+            When::Reset if matches!(self.def.target, Target::Upscaler | Target::UpscalerScale | Target::FsrVersion) && !larp_gpu::dlss::live() => {
                 When::Start("none of DLSS, FSR and XeSS is there, or no hook of the title's frame reset")
             }
             w @ (When::Now | When::Reset) if matches!(self.def.target, Target::FrameGenerator | Target::FrameGeneration) => {
@@ -104,8 +104,8 @@ impl Opt {
 
     fn text(&self, pick: Pick) -> String {
         match pick {
-            None if self.def.target == Target::FirstPersonFov => "Game default".to_owned(),
-            Some(i) if self.def.target == Target::FirstPersonFov => format!("{} deg", self.def.choices[i].text),
+            None if matches!(self.def.target, Target::FirstPersonFov | Target::ThirdPersonFov) => "Game default".to_owned(),
+            Some(i) if matches!(self.def.target, Target::FirstPersonFov | Target::ThirdPersonFov) => format!("{} deg", self.def.choices[i].text),
             Some(i) if matches!(self.def.target, Target::Upscaler) && self.def.choices[i].text == "off" => {
                 "Game Default (TAAU)".to_owned()
             }
@@ -123,6 +123,11 @@ impl Opt {
                 let named = larp_game::settings::nr_scale_name(text).map_or_else(|| text.to_owned(), |name| format!("{text} {name}"));
                 if pick.is_some() { named } else { format!("default ({named})") }
             }
+            // The file has the numbers; NVIDIA's names for them here.
+            Some(i) if self.def.target == Target::NrPreset => {
+                larp_game::settings::NR_PRESET_NAMES.get(i).copied().unwrap_or(self.def.choices[i].text).to_owned()
+            }
+            None if self.def.target == Target::NrPreset => "default (Auto)".to_owned(),
             Some(i) => self.def.choices[i].text.to_owned(),
             None if self.def.target == Target::UpscalerScale => {
                 let scale = larp_gpu::dlss::default_scale(crate::console::current());
@@ -234,10 +239,17 @@ fn join_status(xess: Option<String>, fell_back: bool, layer: impl FnOnce() -> St
 // Whole degrees, with zero reserved for the game's own camera. The camera
 // reads this on its hot path, including during an uncommitted F10 preview.
 static FIRST_PERSON_FOV: AtomicU8 = AtomicU8::new(0);
+static THIRD_PERSON_FOV: AtomicU8 = AtomicU8::new(0);
 
 /// Horizontal first-person FOV at 16:9, or None to leave the game in control.
 pub fn first_person_fov() -> Option<f32> {
     let degrees = FIRST_PERSON_FOV.load(Ordering::Relaxed);
+    (degrees != 0).then_some(f32::from(degrees))
+}
+
+/// The same for the camera behind the player.
+pub fn third_person_fov() -> Option<f32> {
+    let degrees = THIRD_PERSON_FOV.load(Ordering::Relaxed);
     (degrees != 0).then_some(f32::from(degrees))
 }
 
@@ -370,7 +382,7 @@ fn env_value(s: &Setting, text: &str) -> Option<f64> {
             _ => None,
         },
         // One of the option's own values, by its text.
-        Target::Reflex => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(text.trim())).map(|c| c.value),
+        Target::Reflex | Target::FsrVersion => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(text.trim())).map(|c| c.value),
         // `frame_warp` is intentionally settings-only (`env: None`).
         Target::FrameWarp => None,
         // Degrees, using the exact same parse + clamp policy as `larp_gpu::framewarp`.
@@ -425,6 +437,7 @@ fn env_value(s: &Setting, text: &str) -> Option<f64> {
         // `perf_alerts` is settings.ini only, like `frame_warp`: no
         // launch variable, nothing in the shader cache's key.
         Target::FirstPersonFov
+        | Target::ThirdPersonFov
         | Target::NeuralRenderingScale
         | Target::NrLevel(_)
         | Target::NrPreset
@@ -437,6 +450,7 @@ fn env_value(s: &Setting, text: &str) -> Option<f64> {
         Target::PanelScale => parse_panel_scale_env(text),
         Target::ColorFilter => parse_scale_env(text, 0.0, 1.0),
         Target::PanelOpacity => parse_scale_env(text, 0.20, 1.0),
+        Target::PanelCorner => larp_gpu::overlay::corner_named(text).map(f64::from),
         Target::F10Style => match text.trim().to_ascii_lowercase().as_str() {
             "tequila" => Some(0.0),
             "game" => Some(1.0),
@@ -477,6 +491,7 @@ fn ours(target: Target, value: Option<f64>) {
         }
         Target::Upscaler => larp_gpu::dlss::ask_upscaler(value.map(|v| v as u32)),
         Target::UpscalerScale => larp_gpu::dlss::ask_scale(value),
+        Target::FsrVersion => larp_gpu::dlss::ask_fsr_3_1(value == Some(3.1)),
         Target::Sharpening => larp_gpu::sharpen::ask(value.unwrap_or(0.2)),
         Target::Sharpener => larp_gpu::sharpen::ask_mode(value.unwrap_or(0.0) as u32),
         Target::RayReconstruction => {
@@ -511,6 +526,7 @@ fn ours(target: Target, value: Option<f64>) {
         Target::FullReflections => FULL_REFLECTIONS.store(value == Some(1.0), Ordering::Relaxed),
         Target::FirstPerson => crate::firstperson::set(value == Some(1.0)),
         Target::FirstPersonFov => FIRST_PERSON_FOV.store(value.unwrap_or(0.0) as u8, Ordering::Relaxed),
+        Target::ThirdPersonFov => THIRD_PERSON_FOV.store(value.unwrap_or(0.0) as u8, Ordering::Relaxed),
         // Read once, at the first translation; the aim vignette by `apps/larp` through
         // [`screen_effect_kept`].
         Target::ScreenEffect(effect) => {
@@ -542,6 +558,7 @@ fn ours(target: Target, value: Option<f64>) {
         Target::RainFix => RAIN_FIX.store(value.map_or(0, |v| if v == 0.0 { 1 } else { 2 }), Ordering::Relaxed),
         Target::PanelScale => larp_gpu::overlay::ask_panel_scale((value.unwrap_or(1.0) * 100.0).round() as u32),
         Target::PanelOpacity => larp_gpu::overlay::ask_panel_opacity((value.unwrap_or(0.80) * 100.0).round() as u32),
+        Target::PanelCorner => larp_gpu::overlay::ask_panel_corner(value.unwrap_or(0.0) as u32),
         Target::PerfAlerts => {
             use larp_gpu::overlay::advisor;
             advisor::set_mode(advisor::Mode::from_setting(value));
@@ -630,7 +647,7 @@ fn ours_status(def: &Setting) -> String {
         Target::Reflex => larp_gpu::reflex::status(),
         Target::FrameWarp | Target::FrameWarpReach => larp_gpu::framewarp::status(),
         Target::FrameGeneration | Target::FrameGenerator => frame_generation_status(),
-        Target::Upscaler | Target::UpscalerScale => larp_gpu::dlss::status(),
+        Target::Upscaler | Target::UpscalerScale | Target::FsrVersion => larp_gpu::dlss::status(),
         Target::Sharpening | Target::Sharpener => larp_gpu::sharpen::status(),
         Target::RayReconstruction => larp_gpu::rr::status(),
         Target::BeerRr => larp_gpu::rrraw::status(),
@@ -651,11 +668,13 @@ fn ours_status(def: &Setting) -> String {
         Target::Estimate(_) => larp_gpu::estimate::status(),
         Target::FirstPerson
         | Target::FirstPersonFov
+        | Target::ThirdPersonFov
         | Target::ScreenEffect(_)
         | Target::FullReflections
         | Target::DrawScale
         | Target::PanelScale
         | Target::PanelOpacity
+        | Target::PanelCorner
         | Target::F10Style
         | Target::HudPlacement
         | Target::Field { .. }
@@ -1144,6 +1163,7 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
                 read(block, height_at, Kind::U32) as u32,
             )),
             Target::UpscalerScale
+            | Target::FsrVersion
             | Target::Reflex
             | Target::FrameWarp
             | Target::FrameWarpReach
@@ -1163,6 +1183,7 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::FullReflections
             | Target::FirstPerson
             | Target::FirstPersonFov
+            | Target::ThirdPersonFov
             | Target::ScreenEffect(_)
             | Target::DisplayMode
             | Target::Hdr
@@ -1175,6 +1196,7 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::ColorFilter
             | Target::PanelScale
             | Target::PanelOpacity
+            | Target::PanelCorner
             | Target::HudPlacement
             | Target::RainFix
             | Target::PerfAlerts
@@ -1200,6 +1222,7 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
                 write(block, height_at, Kind::U32, f64::from(h));
             }
             Target::UpscalerScale
+            | Target::FsrVersion
             | Target::Reflex
             | Target::FrameWarp
             | Target::FrameWarpReach
@@ -1219,6 +1242,7 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::FullReflections
             | Target::FirstPerson
             | Target::FirstPersonFov
+            | Target::ThirdPersonFov
             | Target::ScreenEffect(_)
             | Target::DisplayMode
             | Target::Hdr
@@ -1231,6 +1255,7 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::ColorFilter
             | Target::PanelScale
             | Target::PanelOpacity
+            | Target::PanelCorner
             | Target::HudPlacement
             | Target::RainFix
             | Target::PerfAlerts
@@ -2672,7 +2697,7 @@ mod tests {
         };
         press(TOGGLE);
         // Interface is 2 steps back from Display (Display -> Controls -> Interface).
-        // Rows: panel_scale, panel_opacity, perf_alerts, f10_style.
+        // Rows: panel_scale, panel_opacity, panel_corner, perf_alerts, f10_style.
         press(PREV_PAGE);
         press(PREV_PAGE);
         press(UP);
@@ -2732,7 +2757,7 @@ mod tests {
         };
         press(TOGGLE);
         // Interface is 2 steps back from Display (Display -> Controls -> Interface).
-        // Rows: hud_placement (index 0), panel_scale (index 1), panel_opacity, perf_alerts, f10_style.
+        // Rows: hud_placement (index 0), panel_scale (index 1), panel_opacity, panel_corner, perf_alerts, f10_style.
         press(PREV_PAGE);
         press(PREV_PAGE);
         press(DOWN);
@@ -2763,13 +2788,89 @@ mod tests {
     }
 
     #[test]
+    fn panel_corner_is_live_kept_and_yields_to_the_environment() {
+        use larp_gpu::overlay::panel_corner;
+        use std::fs;
+
+        // Isolate the menu state and environment from concurrent settings tests.
+        const CHILD: &str = "LARP_TEST_PANEL_CORNER";
+        let Ok(case) = std::env::var(CHILD) else {
+            // (What names no corner counts for nothing, as before.)
+            for value in ["nonsense", "right"] {
+                let output = std::process::Command::new(std::env::current_exe().unwrap())
+                    .args(["--exact", std::thread::current().name().unwrap(), "--nocapture"])
+                    .env(CHILD, value)
+                    .env("LARP_PANEL_CORNER", value)
+                    .output()
+                    .unwrap();
+                let stdout = String::from_utf8_lossy(&output.stdout);
+                assert!(
+                    output.status.success() && stdout.contains("1 passed;"),
+                    "{stdout}{}",
+                    String::from_utf8_lossy(&output.stderr)
+                );
+            }
+            return;
+        };
+
+        let path = std::env::temp_dir().join(format!("larp-panel-corner-{}.ini", std::process::id()));
+        fs::write(&path, "[picture]\n").unwrap();
+        load(path.clone());
+        let fixed = case == "right";
+        assert_eq!(panel_corner(), [fixed, false], "nothing chosen");
+        let text = "[picture]\npanel_corner = bottom-right\n";
+        fs::write(&path, text).unwrap();
+        load(path.clone());
+        assert_eq!(panel_corner(), if fixed { [true, false] } else { [true, true] });
+        let press = |action| {
+            assert!(input(action, true));
+            input(0, false);
+        };
+        press(TOGGLE);
+        // Interface is 2 steps back from Display. Rows: hud_placement, panel_scale, panel_opacity, panel_corner.
+        press(PREV_PAGE);
+        press(PREV_PAGE);
+        for _ in 0..3 {
+            press(DOWN);
+        }
+        press(CONFIRM);
+        press(RIGHT);
+        press(CONFIRM);
+        if fixed {
+            assert_eq!(panel_corner(), [true, false]);
+            assert_eq!(fs::read_to_string(&path).unwrap(), text);
+        } else {
+            // From the last choice around to the default, then on from there.
+            assert_eq!(panel_corner(), [false, false]);
+            assert_eq!(fs::read_to_string(&path).unwrap(), text.replace("bottom-right", "default"));
+            for (label, corner) in [("top-left", [false; 2]), ("top-right", [true, false]), ("bottom-left", [false, true])] {
+                press(CONFIRM);
+                press(RIGHT);
+                press(CONFIRM);
+                assert_eq!(panel_corner(), corner, "{label}");
+                assert_eq!(fs::read_to_string(&path).unwrap(), text.replace("bottom-right", label));
+            }
+        }
+        press(TOGGLE);
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
     fn env_value_accepts_unlisted_even_output_resolution_and_rejects_invalid() {
         let def = larp_game::settings::SETTINGS.iter().find(|d| d.key == "resolution").expect("resolution setting");
         assert_eq!(
             env_value(def, " 3200x1350 "),
             Some(larp_game::settings::size(3200, 1350))
         );
+        assert_eq!(
+            env_value(def, "1920x1080"),
+            Some(larp_game::settings::size(1920, 1080))
+        );
         assert_eq!(env_value(def, "3201x1350"), None);
+        assert_eq!(env_value(def, "3200x1351"), None);
+        assert_eq!(env_value(def, "0x0"), None);
+        assert_eq!(env_value(def, "1920x0"), None);
+        assert_eq!(env_value(def, "0x1080"), None);
         assert_eq!(env_value(def, "320x240"), None);
         assert_eq!(env_value(def, "not-a-size"), None);
     }
@@ -2800,22 +2901,31 @@ mod tests {
     }
 
     #[test]
-    fn first_person_fov_has_a_native_default_and_whole_degree_choices() {
-        let def = SETTINGS.iter().find(|s| s.key == "first_person_fov").unwrap();
-        assert_eq!(def.target, Target::FirstPersonFov);
-        assert!(!def.target.in_block());
-        assert_eq!(def.when, When::Now);
-        assert_eq!(parse(def, "default"), Some(None));
-        assert!(file::default_text().contains("first_person_fov = default\n"));
-        assert_eq!(file::values(def), "default, 70 to 120");
-        for (i, value) in (70..=120).enumerate() {
-            assert_eq!(parse(def, &value.to_string()), Some(Some(i)));
-            assert_eq!(def.choices[i].value, f64::from(value));
+    fn both_angles_have_a_native_default_and_whole_degree_choices() {
+        for (key, target) in [("first_person_fov", Target::FirstPersonFov), ("third_person_fov", Target::ThirdPersonFov)] {
+            let def = SETTINGS.iter().find(|s| s.key == key).unwrap();
+            assert_eq!(def.target, target);
+            assert!(!def.target.in_block());
+            assert_eq!(def.when, When::Now);
+            assert_eq!(parse(def, "default"), Some(None));
+            assert!(file::default_text().contains(&format!("{key} = default\n")));
+            assert_eq!(file::values(def), "default, 70 to 120");
+            for (i, value) in (70..=120).enumerate() {
+                assert_eq!(parse(def, &value.to_string()), Some(Some(i)));
+                assert_eq!(def.choices[i].value, f64::from(value));
+            }
+            assert_eq!(parse(def, "90.0"), parse(def, "90"));
+            for invalid in ["", "0", "69", "121", "90.5", "NaN", "inf"] {
+                assert_eq!(parse(def, invalid), None);
+            }
         }
-        assert_eq!(parse(def, "90.0"), parse(def, "90"));
-        for invalid in ["", "0", "69", "121", "90.5", "NaN", "inf"] {
-            assert_eq!(parse(def, invalid), None);
-        }
+        // Each one has its own.
+        let def = |key| SETTINGS.iter().find(|s| s.key == key).unwrap();
+        ours(def("third_person_fov").target, Some(100.0));
+        assert_eq!(third_person_fov(), Some(100.0));
+        assert_ne!(first_person_fov(), Some(100.0));
+        ours(def("third_person_fov").target, None);
+        assert_eq!(third_person_fov(), None);
     }
 
     fn frame_generator() -> &'static Setting {
@@ -2835,6 +2945,20 @@ mod tests {
         let upscaler = SETTINGS.iter().find(|d| d.target == Target::Upscaler).unwrap();
         assert_eq!(env_value(upscaler, "0"), Some(0.0));
         assert_eq!(env_value(upscaler, "3"), Some(3.0));
+        let version = SETTINGS.iter().find(|d| d.target == Target::FsrVersion).unwrap();
+        for (text, value) in [("auto", Some(0.0)), (" Auto ", Some(0.0)), ("3.1", Some(3.1)), ("4", None), ("", None)] {
+            assert_eq!(env_value(version, text), value, "LARP_FSR_VERSION={text}");
+        }
+    }
+
+    #[test]
+    fn the_fsr_version_of_the_file_is_read_and_an_unknown_one_is_left() {
+        for (line, value) in [("", None), ("fsr_version = default", None), ("fsr_version = auto", Some(0.0)), ("fsr_version = 3.1", Some(3.1)), ("fsr_version = 9", None)] {
+            let mut opts = options(Path::new("settings.ini"), &file::File::parse(line));
+            let version = opts.iter_mut().find(|o| o.def.key == "fsr_version").unwrap();
+            version.env = None;
+            assert_eq!(version.written(), value, "{line}");
+        }
     }
 
     #[test]

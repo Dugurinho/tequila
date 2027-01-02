@@ -6,7 +6,6 @@
 Writes launcher/src/debug-variables.json from the names in the source and the comments about them.
 Run it before a release; the tab takes a variable that is not in the list too.
 """
-import collections
 import json
 import os
 import re
@@ -15,8 +14,15 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 OUT = os.path.join(ROOT, 'launcher', 'src', 'debug-variables.json')
 NAME = r'(?:LARP|TEQUILA)_[A-Z0-9_]*[A-Z0-9]'
 # Between the launcher, the game and the build: nobody sets these by hand.
-INSIDE = {'TEQUILA_BUILD_ID', 'TEQUILA_CLASSIC', 'TEQUILA_HOME', 'TEQUILA_NATIVE_DIR', 'TEQUILA_NATIVE_EMBED_DIR'}
+INSIDE = {'TEQUILA_BUILD_ID', 'TEQUILA_HOME', 'TEQUILA_NATIVE_DIR', 'TEQUILA_NATIVE_EMBED_DIR',
+          'TEQUILA_PAST_FIXES'}
 SKIP = {'target', 'tests', 'examples', 'benches', 'node_modules', 'third-party'}
+# What is built for 2.0. (The rest of `apps` and `crates` is the classic version's, which 2.0.0-legacy was the last to have.)
+# The same as in `apps/larp/src/past_fixes.rs`.
+BUILT = ['native/crates'] + [f'crates/{name}' for name in (
+    'larp-backups', 'larp-hdr', 'larp-modman', 'larp-pack', 'larp-rays', 'larp-shader', 'larp-triggers', 'larp-wide',
+    'tequila-ssa-decompiler', 'larp-gpu/src/overlay', 'larp-gpu/src/nvprofile.rs')] + [f'apps/larp/src/{name}' for name in (
+    'main.rs', 'agility.rs', 'host.rs', 'inspect.rs', 'native.rs', 'native', 'reflex.rs', 'shader.rs')]
 
 
 def read(*path):
@@ -25,6 +31,9 @@ def read(*path):
 
 
 def sources(folder):
+    if folder.endswith('.rs'):
+        yield read(folder)
+        return
     for at, folders, files in os.walk(os.path.join(ROOT, folder)):
         folders[:] = sorted(f for f in folders if f not in SKIP)
         for name in sorted(files):
@@ -69,17 +78,20 @@ def owned():
     keys = process.split('const MANAGED_LARP_ENV_KEYS')[1].split('];')[0]
     names = set(re.findall(rf'"({NAME})"', keys))
     settings = read('crates', 'larp-game', 'src', 'settings.rs')
-    return names | set(re.findall(rf'env: Some\(\s*"({NAME})"', settings))
+    owned_names = names | set(re.findall(rf'env: Some\(\s*"({NAME})"', settings))
+    for included in re.findall(r'include!\("([^"]+)"\)', settings):
+        extra = read('crates', 'larp-game', 'src', included)
+        owned_names |= set(re.findall(rf'\bSome\(\s*"({NAME})"', extra))
+    return owned_names
 
 
 def main():
-    engines, about, example = collections.defaultdict(set), {}, {}
-    for engine, folder in (('native', 'native/crates'), ('classic', 'crates'), ('classic', 'apps')):
+    names, about, example = set(), {}, {}
+    for folder in BUILT:
         for text in sources(folder):
             text = without_tests(text)
             code = re.sub(r'^[ \t]*//.*$', '', text, flags=re.M)
-            for name in re.findall(rf'"({NAME})"', code):
-                engines[name].add(engine)
+            names.update(re.findall(rf'"({NAME})"', code))
             for block in re.finditer(r'(?:^[ \t]*//[/!]?.*\n)+', text, re.M):
                 words = plain(block[0])
                 for m in re.finditer(rf'`({NAME})(?:=([^`]*))?`', words):
@@ -99,8 +111,8 @@ def main():
 
     skip = owned() | INSIDE
     rows = []
-    for name in sorted(set(engines) - skip):
-        row = {'name': name, 'in': '+'.join(sorted(engines[name], reverse=True))}
+    for name in sorted(names - skip):
+        row = {'name': name}
         if name in about:
             row['about'] = about[name][1]
         if name in example:

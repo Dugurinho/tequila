@@ -36,6 +36,7 @@ mod band;
 mod feedback;
 mod feel;
 mod haptics;
+mod impulse;
 pub use haptics::DUALSENSE_MOD;
 pub fn defer_dualsense_haptics_to_mod() {
     haptics::defer_to_mod();
@@ -413,6 +414,42 @@ pub fn install_dualsense_triggers() {
     }
 }
 
+/// Has the motors in an Xbox pad's triggers follow the player's vehicle, as in
+/// the native version (`LARP_IMPULSE_TRIGGERS=0`: off). Call once every other
+/// hook and mod is in: a mod may have the script update already.
+///
+/// # Safety
+/// `base` is the mapped title image, and no title thread runs yet.
+pub unsafe fn install_impulse_triggers(blake3_hex: &str, base: usize) {
+    // SAFETY: the caller's promise.
+    unsafe { impulse::install(blake3_hex, base) };
+}
+
+/// The game's window is in front and our menu does not have the pads.
+fn pads_are_the_games() -> bool {
+    host::focused() && !mnk::MENU_OPEN.load(Ordering::Acquire)
+}
+
+/// Whether the only pad is an Xbox one in the first place, and the motors asked
+/// for go to it: then its triggers' motors can be ours.
+fn lone_xbox_pad(pads: &[Option<PadState>; PADS], ps_slots: &[bool; PADS], targets: &[MotorTarget]) -> bool {
+    pads.iter().map(Option::is_some).eq((0..PADS).map(|slot| slot == 0))
+        && !ps_slots[0]
+        && targets.contains(&MotorTarget::Host(0))
+}
+
+#[test]
+fn only_a_lone_xbox_pad_that_gets_the_motors_has_its_triggers_turned() {
+    let pads = |there: &[usize]| std::array::from_fn(|slot| there.contains(&slot).then(PadState::default));
+    let (none, host) = ([false; PADS], [MotorTarget::Host(0)]);
+    assert!(lone_xbox_pad(&pads(&[0]), &none, &host));
+    assert!(!lone_xbox_pad(&pads(&[]), &none, &host));
+    assert!(!lone_xbox_pad(&pads(&[1]), &none, &host));
+    assert!(!lone_xbox_pad(&pads(&[0, 1]), &none, &host));
+    assert!(!lone_xbox_pad(&pads(&[0]), &std::array::from_fn(|slot| slot == 0), &host), "a PlayStation pad");
+    assert!(!lone_xbox_pad(&pads(&[0]), &none, &[MotorTarget::Hid(7)]), "a DualSense is played with");
+}
+
 /// Stops rumble and releases DualSense adaptive triggers on all open
 /// PlayStation pads (larpcity/larp#875); `true` when a pad was told to.
 pub fn stop_playstation_rumble() -> bool {
@@ -431,6 +468,7 @@ pub fn stop_playstation_rumble() -> bool {
 pub fn shutdown() {
     #[cfg(windows)]
     {
+        impulse::stop();
         sdl::shutdown();
         xbox_led::shutdown();
         haptics::stop();
@@ -928,13 +966,17 @@ fn solo_view_replays_but_never_crosses_a_disconnect() {
     assert_eq!(sample(4, 950_000, MENU), (false, MENU));
 }
 
+/// F7, or what the player made it.
+fn is_first_person(key: &KeyState) -> bool {
+    mnk::own_key_held(mnk::Own::FirstPerson, &[key.virtual_key])
+}
+
 /// Menu inputs held on the host's pads (joined) and keyboard.
 fn menu_held(pad: &PadState, keys: &[KeyState], back: u32, chord: bool) -> u32 {
     use crate::settings as menu;
-    // Virtual keys: F10, F7, the arrows, Enter, Escape, Tab, Page Up, Page Down.
-    const KEYS: [(u8, u32); 11] = [
+    // Virtual keys: F10, the arrows, Enter, Escape, Tab, Page Up, Page Down.
+    const KEYS: [(u8, u32); 10] = [
         (0x79, menu::TOGGLE),
-        (0x76, menu::FIRST_PERSON),
         (0x26, menu::UP),
         (0x28, menu::DOWN),
         (0x25, menu::LEFT),
@@ -958,6 +1000,10 @@ fn menu_held(pad: &PadState, keys: &[KeyState], back: u32, chord: bool) -> u32 {
         .iter()
         .filter(|(vk, _)| keys.iter().any(|k| k.virtual_key == *vk))
         .fold(0, |all, (_, action)| all | action);
+    // The open menu's keys are those without an F.
+    if keys.iter().any(|k| is_first_person(k) && (!mnk::menu_open() || matches!(k.virtual_key, 0x70..=0x7B))) {
+        held |= menu::FIRST_PERSON;
+    }
     held |= BUTTONS.iter().filter(|(bit, _)| pad.buttons & bit != 0).fold(0, |all, (_, action)| all | action);
     // The left stick as a d-pad.
     for (on, action) in [(pad.left_y > 0.5, menu::UP), (pad.left_y < -0.5, menu::DOWN), (pad.left_x < -0.5, menu::LEFT), (pad.left_x > 0.5, menu::RIGHT)] {
@@ -1155,7 +1201,7 @@ fn menu_back_sources_remain_distinct() {
 // B is joined across devices. Leave it down if any visible source is a
 // fresh press, including a script sharing slot zero with a physical pad.
 fn filter_menu_input(pad: &mut PadState, keys: &mut Vec<KeyState>, back: u32, closing: u32) {
-    keys.retain(|key| key.virtual_key != 0x76 && !mnk::closing_key(key.virtual_key, closing));
+    keys.retain(|key| !is_first_person(key) && !mnk::closing_key(key.virtual_key, closing));
     if back != 0 && back & !closing == 0 {
         pad.buttons &= !B;
     }
@@ -1354,6 +1400,10 @@ struct AutoHid {
     hid_previous: Option<PadState>,
     /// Polls left in the [`OVERLAP_WINDOW`] since the HID pad's last press.
     hid_recent: u8,
+    /// The host slots that are the HID pad itself, as a remapper shows it.
+    twins: larp_triggers::twin::Twins<PADS>,
+    /// Haptics stream to a DualSense now.
+    streams: bool,
 }
 
 /// Whether `now` presses something `previous` did not: a button, or a
@@ -1456,6 +1506,8 @@ impl AutoHid {
             armed |= slot.armed;
         }
         self.host = pressed.or(moved).or(self.host);
+        let sticks = |pad: PadState| [pad.left_x, pad.left_y, pad.right_x, pad.right_y];
+        self.twins.see(pads.map(|pad| pad.map(sticks)), report.as_ref().map(|(_, pad)| sticks(*pad)));
         if let Some((_, hid)) = report {
             self.presses.sample(hid, armed, overlap);
             if pressed.is_none()
@@ -1468,7 +1520,14 @@ impl AutoHid {
     }
 }
 
+/// The one pad they make, with its triggers as far as the player asks for (`LARP_TRIGGER_FULL_AT`).
 fn joined_input(mode: playstation::Mode, pads: &[Option<PadState>; PADS], hid: Option<PadState>) -> PadState {
+    let pad = joined(mode, pads, hid);
+    let [left_trigger, right_trigger] = larp_triggers::range::pulled([pad.left_trigger, pad.right_trigger]);
+    PadState { left_trigger, right_trigger, ..pad }
+}
+
+fn joined(mode: playstation::Mode, pads: &[Option<PadState>; PADS], hid: Option<PadState>) -> PadState {
     match (mode, hid) {
         (_, None) => merged(pads),
         // A synthetic idle host would apply the multi-pad deadzone to a lone HID pad.
@@ -1528,7 +1587,10 @@ impl AutoHid {
         if mode == Mode::Auto {
             // The first HID report supplies input. Do not also vibrate
             // a second HID pad, an idle host or the virtual counterpart.
-            if let Some(slot) = self.host {
+            // A remapper's picture of the DualSense whose haptics play: the motors are played among them, where the
+            // remapper's own motor reports would end them.
+            let itself = |slot: usize| self.streams && self.twins.is(slot) && !reports.is_empty();
+            if let Some(slot) = self.host.filter(|slot| !itself(*slot)) {
                 targets.push(MotorTarget::Host(slot));
             } else if let Some(&(id, _)) = reports.first() {
                 targets.push(MotorTarget::Hid(id));
@@ -2159,6 +2221,57 @@ mod auto_hid_tests {
     }
 
     #[test]
+    fn a_worn_trigger_reaches_the_title_whole() {
+        if std::env::var("LARP_TRIGGER_FULL_AT").as_deref() != Ok("100,70") {
+            let this = concat!(module_path!(), "::a_worn_trigger_reaches_the_title_whole").split_once("::").unwrap().1;
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([this, "--exact"])
+                .env("LARP_TRIGGER_FULL_AT", "100,70")
+                .output()
+                .unwrap();
+            let said = String::from_utf8_lossy(&output.stdout);
+            assert!(output.status.success() && said.contains("1 passed"), "{said}");
+            return;
+        }
+        let worn = PadState { left_trigger: 0.5, right_trigger: 0.7, ..Default::default() };
+        let joined = joined_input(playstation::Mode::Auto, &[None; PADS], Some(worn));
+        assert_eq!((joined.left_trigger, joined.right_trigger), (0.5, 1.0), "a PlayStation pad");
+        let pads = std::array::from_fn(|slot| (slot == 0).then_some(worn));
+        assert_eq!(joined_input(playstation::Mode::Auto, &pads, None).right_trigger, 1.0, "an Xbox pad");
+    }
+
+    /// A DualSense that DS4Windows also shows as an Xbox pad: its motors are its haptics then, or the remapper's own
+    /// motor reports would silence them.
+    #[test]
+    fn a_remapped_dualsense_keeps_its_own_motors_while_its_haptics_play() {
+        use playstation::Mode;
+        let mut auto = AutoHid::default();
+        for n in 0..200u32 {
+            let (left_y, left_x) = (n as f32 / 10.0).sin_cos();
+            let buttons = if n == 199 { A } else { 0 };
+            let real = PadState { buttons, left_x, left_y, right_trigger: 0.7, ..Default::default() };
+            let host = PadState { right_trigger: 1.0, ..real };
+            let pads = std::array::from_fn(|slot| (slot == 0).then_some(host));
+            let reports = auto.sample(Mode::Auto, &pads, &[false; PADS], |out| out.push((5, real)));
+            if n == 199 {
+                // (The remapper's trigger counts: it is the further one.)
+                assert_eq!(joined_input(Mode::Auto, &pads, reports.first().map(|r| r.1)).right_trigger, 1.0);
+                let mut targets = Vec::new();
+                auto.streams = false;
+                auto.motor_targets(Mode::Auto, &pads, &reports, &mut targets);
+                assert_eq!(targets, [MotorTarget::Host(0)], "no haptics: as before");
+                auto.streams = true;
+                auto.motor_targets(Mode::Auto, &pads, &reports, &mut targets);
+                assert_eq!(targets, [MotorTarget::Hid(5)]);
+                // Another pad that is played on, not the same one, keeps its motors.
+                auto.twins = Default::default();
+                auto.motor_targets(Mode::Auto, &pads, &reports, &mut targets);
+                assert_eq!(targets, [MotorTarget::Host(0)]);
+            }
+        }
+    }
+
+    #[test]
     fn explicit_modes_and_sdl_do_not_replay_auto_buttons() {
         let mut auto = armed();
         let pads = [Some(pad(0)); PADS];
@@ -2494,6 +2607,7 @@ impl Hub {
         let hub = Hub::new(source);
         larp_gpu::on_every_report(stats::report);
         larp_gpu::queue::on_present(stats::presented);
+        impulse::start();
         let mut auto = AutoHid::default();
         let mut reports = Vec::new();
         let mut chords = pad_chord_enabled(std::env::var("LARP_OVERLAY_PAD_CHORD").ok().as_deref())
@@ -2531,6 +2645,10 @@ impl Hub {
     ) {
         let wanted = Motors(self.rumble.swap(0, Ordering::Relaxed));
         accent.tick(wanted);
+        if let Some(output) = impulse::handover() {
+            lock(&self.rumbler)(0, output);
+            impulse::handed_over();
+        }
         let send = wanted.needs_send(last, Feedback::current());
         // Snapshot changes only. Never hold up a poll on slow host I/O.
         let changed = {
@@ -2547,6 +2665,7 @@ impl Hub {
             current,
             send.then_some(wanted),
             |target, output| match target {
+                MotorTarget::Host(0) if impulse::grip(output) => {}
                 MotorTarget::Host(slot) => rumbler(slot, output),
                 MotorTarget::Hid(id) => playstation::rumble(id, output),
             },
@@ -2585,7 +2704,9 @@ impl Hub {
             (pads, host_ids, ps_slots, keys, scripted, script_b)
         };
         auto.sample_into(mode, &pads, &ps_slots, reports, playstation::pads_into);
-        {
+        auto.streams = haptics::streams();
+        playstation::beside_remapper(auto.twins.any());
+        let lone_xbox = {
             let mut targets = lock(&self.motor_targets);
             if mode == playstation::Mode::Native {
                 let was_native = matches!(targets.first(), Some(MotorTarget::Hid(_)));
@@ -2595,7 +2716,8 @@ impl Hub {
                 }
             }
             auto.motor_targets(mode, &pads, reports, &mut targets);
-        }
+            lone_xbox_pad(&pads, &ps_slots, &targets)
+        };
         let activity = host_activity(&pads, &ps_slots);
         let physical_zero = pads[0];
         pads[0] = scripted;
@@ -2622,6 +2744,7 @@ impl Hub {
             Default::default()
         };
         let (pad, keys) = hotkeys_and_menu(host_pad, keys, back, chord);
+        impulse::pads(lone_xbox, pad.right_trigger, pad.left_trigger);
         let events = self.state().poll(&self.devices, pad, keys);
         stats::polled();
         self.deliver(events);
@@ -3669,7 +3792,7 @@ mod host {
     }
 
     /// The foreground window is one of ours (the title's or our fallback).
-    fn focused() -> bool {
+    pub(super) fn focused() -> bool {
         let mut process = 0;
         // SAFETY: plain queries; a null window gives process 0.
         unsafe {

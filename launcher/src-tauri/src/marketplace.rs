@@ -21,7 +21,7 @@ use std::{
     collections::HashMap,
     fs,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, atomic::Ordering::Relaxed},
     time::{Duration, Instant, SystemTime},
 };
 
@@ -35,6 +35,20 @@ use transfer::{Arrived, Cancelled, Job, Watch};
 use types::*;
 
 use crate::{Launcher, Reply, config::Config, mods, process, reply};
+
+/// Refuses a change while Tequila Mod Tool is bisecting: the mods it has moved
+/// aside would be taken for removed ones and dropped from `marketplace-installed.json`.
+fn ensure_no_bisect(root: &Path) -> Result<()> {
+    ensure!(
+        !mods::library::bisect_damaged(root),
+        "ModLibrary/bisect.json is damaged or unreadable. Repair or delete it before changing Marketplace mods."
+    );
+    ensure!(
+        !mods::library::bisect_active(root),
+        "A bisect is running in Tequila Mod Tool. Finish or stop it before changing Marketplace mods."
+    );
+    Ok(())
+}
 
 const PROGRESS: &str = "marketplace:download-progress";
 pub const PICTURES: &str = "market-img";
@@ -61,6 +75,7 @@ fn browse(sources: &Sources, query: &BrowseQuery) -> Result<BrowseResult> {
     };
     let (mut categories, mut tags) = (Facets::default(), Facets::default());
     let mut found: Vec<MarketplaceMod> = Vec::new();
+    let mut has_downloads = false;
     let wanted = views.iter().filter(|view| view.config.enabled).filter(|view| {
         let id = Some(&view.config.id);
         query.source.is_none() || query.source.as_ref() == id
@@ -71,6 +86,7 @@ fn browse(sources: &Sources, query: &BrowseQuery) -> Result<BrowseResult> {
             let item = &own.item;
             categories.add(&item.categories);
             tags.add(&item.tags);
+            has_downloads |= item.downloads.is_some_and(|count| count > 0);
             if !has(&item.categories, &query.category) || !has(&item.tags, &query.tag) {
                 continue;
             }
@@ -92,6 +108,10 @@ fn browse(sources: &Sources, query: &BrowseQuery) -> Result<BrowseResult> {
     // (Stable: without a date, a source's own order stays.)
     found.sort_by(|a, b| match query.sort {
         Sort::Name => a.title.to_lowercase().cmp(&b.title.to_lowercase()),
+        Sort::Downloads => b
+            .downloads
+            .cmp(&a.downloads)
+            .then_with(|| b.updated_at.cmp(&a.updated_at)),
         Sort::Newest | Sort::First => first(b)
             .cmp(&first(a))
             .then_with(|| b.updated_at.cmp(&a.updated_at)),
@@ -105,6 +125,7 @@ fn browse(sources: &Sources, query: &BrowseQuery) -> Result<BrowseResult> {
         total,
         categories: categories.list(),
         tags: tags.list(),
+        has_downloads,
         sources: views,
     })
 }
@@ -397,6 +418,8 @@ fn install_mod(
     report(Stage::Installing);
     let mut done = {
         let _held = mods::hold_changes();
+        // (One may have started while the file arrived.)
+        ensure_no_bisect(&places.root)?;
         installer::install(places, &new, &unpacked, wish.overwrite)?
     };
     // After a question about conflicts the file is needed once more.
@@ -544,6 +567,8 @@ impl Launcher {
         Sources {
             path: self.base.join("marketplace-sources.json"),
             cache: Cache::new(self.base.join("marketplace-cache")),
+            regional: sources::regional_source_url(),
+            in_region: self.market_in_chinese.load(Relaxed),
         }
     }
 
@@ -564,7 +589,7 @@ async fn off_thread<T: Send + 'static>(
         .map_err(|error| error.to_string())?
 }
 
-fn open_in_explorer(argument: impl AsRef<std::ffi::OsStr>) -> Result<()> {
+pub(crate) fn open_in_explorer(argument: impl AsRef<std::ffi::OsStr>) -> Result<()> {
     let explorer = std::env::var_os("WINDIR")
         .map(PathBuf::from)
         .context("The Windows folder could not be located")?
@@ -580,6 +605,27 @@ fn open_in_explorer(argument: impl AsRef<std::ffi::OsStr>) -> Result<()> {
 /// would run anything else it is given.
 fn open_in_browser(url: &str) -> Result<()> {
     open_in_explorer(source_url(url)?.as_str())
+}
+
+/// The regional source is for a launcher in Chinese.
+fn in_chinese(language: &str) -> bool {
+    matches!(language, "zh-CN" | "zh-TW")
+}
+
+/// The page says which language the launcher is shown in, before it asks for
+/// anything else and at each change. Until then it counts as another one. Whether
+/// the sources may be others now.
+#[tauri::command]
+pub async fn marketplace_use_language(state: State<'_, Launcher>, language: String) -> Reply<bool> {
+    let chinese = in_chinese(&language);
+    let changed = state.market_in_chinese.swap(chinese, Relaxed) != chinese;
+    let sources = state.market_sources();
+    off_thread(move || {
+        let renamed = sources.rename_regional()?;
+        sources.offer_regional()?;
+        Ok(changed || renamed)
+    })
+    .await
 }
 
 #[tauri::command]
@@ -725,9 +771,11 @@ pub async fn marketplace_install(
                 .path()
                 .download_dir()
                 .context("The Downloads folder could not be located")?;
+            let places = places?;
+            ensure_no_bisect(&places.root)?;
             install_mod(
                 &sources,
-                &places?,
+                &places,
                 &key,
                 &Wish {
                     file_id,
@@ -780,6 +828,7 @@ pub async fn marketplace_uninstall(
         // (Not while its new version arrives.)
         let _job = Job::start(&key)?;
         let _held = mods::hold_changes();
+        ensure_no_bisect(&places.root)?;
         installer::uninstall(&places, &key)?;
         installer::list(&places)
     })
@@ -797,6 +846,7 @@ pub async fn marketplace_toggle_mod(
     off_thread(move || {
         let places = places?;
         let _held = mods::hold_changes();
+        ensure_no_bisect(&places.root)?;
         installer::set_enabled(&places, &key, enabled)?;
         installer::list(&places)
     })

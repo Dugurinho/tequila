@@ -38,6 +38,7 @@ pub mod repairguard;
 // roughness/remap vectors, SR_UPSCALE/GI tier sync, SR_DESTROY double free) and opt-in RT tuning.
 pub mod rtultra;
 pub mod runtime;
+mod scripthook;
 pub mod settings;
 // Ported from larpcity/larp v1.3.0 (#3179): rescues the title's spatial audio setup when the
 // default endpoint refuses it, which otherwise leaves the game silent.
@@ -71,6 +72,7 @@ pub use larp_gpu::wcdemand;
 pub use larp_gpu::descriptor::view_slot_freed;
 pub use larp_gpu::descriptor::view_slot_freeing;
 pub use larp_gpu::heapfeed;
+pub use larp_gpu::hairtiled;
 pub use larp_gpu::mips;
 pub use larp_gpu::slotfree;
 #[cfg(feature = "diagnostics")]

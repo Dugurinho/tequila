@@ -2,7 +2,8 @@
 //! nothing). The look is that of Darner's `overlay/` (GPL-3.0-or-later).
 //!
 //! All of it happens on the panels' thread, twice a second while it is open ([`EVERY`]). A panel that says the same as before is not painted again, and
-//! so not copied for the card either. What this renderer does not know has no line: when the card itself was idle, what a frame copied.
+//! so not copied for the card either; of the whole one only the rows that say something else are drawn ([`Painter`]). What this renderer does not know
+//! has no line: when the card itself was idle, what a frame copied.
 //! In the place of Darner's bar of a frame's phases is what [`render::slow`] notes: how long whatever of ours can hold a frame up took, for each
 //! frame. That is the sum of all threads, so it is no part of the frame's own time.
 mod draw;
@@ -11,7 +12,7 @@ mod look;
 mod small;
 mod specs;
 mod stats;
-mod temps;
+pub(crate) mod temps;
 
 pub(super) fn pc() -> String {
     specs::line()
@@ -36,7 +37,7 @@ use look::{Look, Part};
 #[allow(unused_imports, reason = "for Tequila's menu, which has these options")]
 pub(crate) use look::set;
 use small::{Few, Pen, Said};
-use stats::{GRAPHS, HISTORY, Piece, Row, Stats, largest_first, metric, small, strong};
+use stats::{GRAPHS, HISTORY, Painter, Piece, Row, Stats, largest_first, metric, small, strong};
 
 /// How often there are new figures.
 pub(super) const EVERY: Duration = Duration::from_millis(500);
@@ -313,6 +314,7 @@ enum Says {
 #[derive(Default)]
 pub(super) struct Overlay {
     pen: Option<Pen>,
+    painter: Painter,
     counted: Option<Counted>,
     each: Option<Each>,
     sampled: Option<Instant>,
@@ -344,7 +346,7 @@ impl Overlay {
             };
             Says::Little(Said::of(&few, &look))
         };
-        let pane = self.painted(says, look, picture, settings::panel_scale(), !settings::panel_left());
+        let pane = self.painted(says, look, picture, settings::panel_scale(), settings::panel_corner());
         if let (true, Some(ms)) = (all, numbers.frame) {
             let cost = began.elapsed().as_micros() as f32 * ms / EVERY.as_millis() as f32;
             self.cost += SMOOTH * (cost - self.cost);
@@ -407,10 +409,10 @@ impl Overlay {
     }
 
     /// `scale`: how much larger than usual the player wants it; `right`: on which side, unless `look` says it.
-    fn painted(&mut self, says: Says, mut look: Look, picture: [u32; 2], scale: f32, right: bool) -> Result<Arc<Pane>, String> {
+    fn painted(&mut self, says: Says, mut look: Look, picture: [u32; 2], scale: f32, corner: [bool; 2]) -> Result<Arc<Pane>, String> {
         let [width, height] = picture;
         let percent = (scale * 100.0).round() as u32;
-        let corner = look.corner.unwrap_or([right, false]);
+        let corner = look.corner.unwrap_or(corner);
         look.corner = Some(corner);
         if let Some((said, looked, over, large, pane)) = &self.before
             && (said, looked, over, large) == (&says, &look, &picture, &percent)
@@ -419,8 +421,11 @@ impl Overlay {
         }
         // (The strip lies at the picture's edges.)
         let margin = if matches!(says, Says::All(_)) { (14 * height).div_ceil(941) } else { 0 };
+        // (`LARP_PC_OVERLAY_OPT=0`: every row of the whole panel is drawn anew.)
+        let mut by_rows = false;
         let (size, texels) = match &says {
             Says::Little(said) => {
+                self.painter = Painter::default();
                 let pen = match &mut self.pen {
                     Some(pen) => pen,
                     none => none.insert(Pen::new()?),
@@ -432,7 +437,10 @@ impl Overlay {
                 let usual = look.percent.unwrap_or_else(|| draw::scale_for(height));
                 let room = [width, height].map(|n| n.saturating_sub(2 * margin));
                 let percent = stats::fit(&mut stats, usual, (usual as f32 * scale).round() as u32, room);
-                stats::paint(&stats, percent, 1.0 - look.see)?
+                let ground = 1.0 - look.see;
+                let painted = if small::keeps() { self.painter.paint(&stats, percent, ground) } else { None };
+                by_rows = painted.is_some();
+                painted.map_or_else(|| stats::paint(&stats, percent, ground), Ok)?
             }
         };
         let at = std::array::from_fn(|i| {
@@ -440,6 +448,9 @@ impl Overlay {
             if corner[i] { free.saturating_sub(margin) } else { margin.min(free) }
         });
         let pane = Arc::new(Pane { at, size, texels });
+        if by_rows {
+            self.painter.laid(&pane);
+        }
         self.before = Some((says, look, picture, percent, pane.clone()));
         Ok(pane)
     }

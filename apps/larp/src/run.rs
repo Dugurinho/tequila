@@ -390,6 +390,7 @@ pub fn run(
     impl Drop for PadReleaseGuard {
         fn drop(&mut self) {
             larp_hle::modules::gameinput::shutdown();
+            larp_hdr::end();
         }
     }
     let _pad_release = PadReleaseGuard;
@@ -400,6 +401,11 @@ pub fn run(
         tracing::info!("parachute mission guard enabled");
     } else {
         tracing::info!("parachute mission guard unavailable for this title image");
+    }
+    if std::env::var("LARP_KIND_LOOKUP_GUARD").is_ok_and(|v| v.trim() == "0") {
+        tracing::info!("kind lookup guard: off (LARP_KIND_LOOKUP_GUARD=0)");
+    } else if larp_loader::enable_kind_lookup_guard(&hash, image.base()) {
+        tracing::info!("kind lookup guard enabled (LARP_KIND_LOOKUP_GUARD=0 turns it off)");
     }
     // A script that asks a field of no object goes on instead of ending the title.
     if std::env::var("LARP_SCRIPT_GUARD").is_ok_and(|v| v.trim() == "0") {
@@ -413,6 +419,9 @@ pub fn run(
         if larp_loader::enable_script_list_guard(&hash, image.base()) {
             tracing::info!("script missing-list guard on");
         }
+    }
+    if larp_loader::enable_script_null_guard(&hash, image.base()) {
+        tracing::info!("script null guard on (LARP_SCRIPT_NULL=0 disables)");
     }
     larp_hle::modules::kernel::save_pipelines_on_console_close();
     // Every thread's stack when the title stops for good (the stall observer).
@@ -428,6 +437,9 @@ pub fn run(
     crate::hooks::spatial_audio_init(&hash, image.base());
     // SAFETY: the image matches the original hash and the title has not started.
     unsafe { crate::hooks::audio_mix_unlock(&hash, image.base()) };
+    if larp_game::hooks::hooks(&hash).is_some() {
+        crate::audio_cmd_ring::start(image.base());
+    }
     crate::hooks::capacities(&hash, image.base());
     // SAFETY: this is the mapped image for this hash, before the title runs.
     unsafe { crate::hooks::range_allocator(&hash, image.base()) };
@@ -442,6 +454,8 @@ pub fn run(
         crate::record_room::install_fallback(&hash, image.base());
     }
     crate::poolfull::install(&hash, image.base());
+    // SAFETY: the mapped title image; no title thread runs yet.
+    unsafe { crate::object_room::install(&hash, image.base()) };
     crate::vehfree::install(&hash, image.base(), image.info().size_of_image as usize);
     crate::vehlock::install();
     // SAFETY: the mapped title image; no title thread runs yet.
@@ -462,8 +476,11 @@ pub fn run(
     // known build gets it; there is no per-frame settings hook here, so a 250 ms thread re-applies it.
     if known_build {
         larp_hle::rtultra::install(image.base());
+        // SAFETY: the mapped title image, for good, and the build those places are of.
+        unsafe { larp_rays::install(image.base()) };
         let started = std::thread::Builder::new().name("larp-rt-ultra".to_owned()).spawn(|| loop {
             larp_hle::rtultra::frame();
+            larp_rays::frame();
             crate::jobpool::say_waits();
             std::thread::sleep(std::time::Duration::from_millis(250));
         });
@@ -502,6 +519,17 @@ pub fn run(
     // textures, including the first water readback. Stop before spawn_main
     // with the original initialization error instead of aborting there.
     larp_gpu::require_gameplay_device().map_err(anyhow::Error::msg)?;
+    if larp_gpu::rayregen::asked() {
+        match larp_gpu::rayregen::prepare() {
+            Ok(line) => {
+                println!("dlss           FSR Ray Regeneration: {line}");
+                if !larp_hle::dlss::wanted() {
+                    println!("dlss           FSR Ray Regeneration: LARP_UPSCALER=off; jitter stays [0,0], inverted depth is assumed, and frame resets are not hooked");
+                }
+            }
+            Err(why) => println!("dlss           FSR Ray Regeneration not there: {why}"),
+        }
+    }
     apply_denoiser_patches(&hash, image.base(), rr_at_start);
     crate::hooks::view_pool_free(&hash, image.base());
     crate::hooks::stream_band_choice(&hash, image.base());
@@ -525,6 +553,7 @@ pub fn run(
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { larp_hle::color_filter::install(&hash, image.base()) };
     crate::hooks::aim_vignette(&hash, image.base());
+    crate::phone_exposure::install(&hash, image.base());
     // SAFETY: this image is mapped for the original hash, before any title thread starts.
     unsafe { gi_ultra::full_reflections(&hash, image.base()) };
     crate::hooks::rain_height_range(&hash, image.base());
@@ -532,11 +561,20 @@ pub fn run(
     crate::rain::install(&hash, image.base(), image.info().size_of_image as usize, crate::weather::installed());
     crate::copyback::install(&hash, image.base()).map_err(anyhow::Error::msg)?;
     crate::hair::install(image.base(), image.info().size_of_image as usize);
+    // The streets' globe lamps light the road from afar as well (`LARP_STREET_LAMPS`).
+    // SAFETY: the mapped title image; no title thread runs yet.
+    unsafe { crate::street_lamps::install(&hash, image.base()) };
     // The ripples and foam of small waters against their turn of every frame
     // (`LARP_WATER_DISTURBER_ORDER`): before the lock it compares is replaced.
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { larp_hle::water_order::install(&hash, image.base(), image.info().size_of_image as usize) };
+    // The waves of shallow water at one speed at any frame rate (`LARP_WATER_STEP`).
+    // SAFETY: the mapped title image; no title thread runs yet.
+    unsafe { crate::water_step::install(&hash, image.base()) };
     crate::hooks::mip_counts(&hash, image.base());
+    // Saves wait as long for memory at 240 fps as at 30 (`LARP_BUFFER_DEADLINE`).
+    // SAFETY: the mapped title image; no title thread runs yet.
+    unsafe { crate::buffer_deadline::install(&hash, image.base()) }.map_err(anyhow::Error::msg)?;
     #[cfg(feature = "diagnostics")]
     crate::hooks::speech(&hash, image.base());
     crate::hooks::video_planes(&hash, image.base());
@@ -563,6 +601,9 @@ pub fn run(
     // are complete while no title thread runs yet. Load deferred native mods
     // and plugin hosts now so they see the final image without racing hooks.
     deferred_mods.load(&image_file, image.base(), image.info().size_of_image);
+    // After the mods: one may have the title's script update already.
+    // SAFETY: the mapped title image; no title thread runs yet.
+    unsafe { larp_hle::modules::gameinput::install_impulse_triggers(&hash, image.base()) };
     // SAFETY: imports are bound; from here on we run title code.
     let main = unsafe { Arc::new(image).spawn_main(dlls, larp_hle::modules::placement::title_thread)? };
     let code = main
@@ -571,6 +612,7 @@ pub fn run(
     // A direct entry-point return bypasses the CRT exit hook. Drain before
     // the loader's atexit handler ends the other threads.
     larp_hle::modules::lifecycle::drain_saves();
+    crate::audio_cmd_ring::report("exit");
     println!("title exited with {code}");
     Ok(())
 }
@@ -608,10 +650,15 @@ fn before_the_device(temp: &Path) {
     }
     // Which processors title threads run on, before anything starts one.
     larp_hle::modules::placement::start();
+    // A copy of the saves, before the title has them.
+    larp_backups::make(&larp_hle::runtime::title().saves());
     // The settings file before the hooks that read it.
     larp_hle::settings::load(larp_hle::runtime::title().settings_file());
     larp_loader::report_crashes();
     larp_loader::log_crashes_to(temp.with_file_name("crashes.log"));
+    // Before anybody asks for a screen in HDR; every end turns it back.
+    larp_hdr::begin(&larp_hle::runtime::title().settings_file(), larp_gpu::hdr::wanted(), None);
+    larp_loader::before_a_crash_ends_it(larp_hdr::end);
     larp_hle::modules::kernel::report_host_aborts();
     larp_hle::runtime::use_console_timers();
 }

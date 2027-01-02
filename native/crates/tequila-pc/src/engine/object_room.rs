@@ -38,7 +38,7 @@ static NAMED_EVER: AtomicU32 = AtomicU32::new(0);
 ///
 /// # Safety
 /// `base` is where the program of this build is mapped.
-unsafe fn used(base: usize, pool: usize) -> Option<(u32, u32)> {
+pub(super) unsafe fn used(base: usize, pool: usize) -> Option<(u32, u32)> {
     // SAFETY: by contract; the engine sets the address once the pool is made, and keeps the pool to its end.
     unsafe {
         let pool = (*((base + pool) as *const AtomicUsize)).load(Relaxed);
@@ -62,6 +62,13 @@ pub(super) fn look() {
     if let Some((used, _)) = unsafe { used(base, NAMED_POOL) } {
         NAMED_EVER.fetch_max(used, Relaxed);
     }
+}
+
+/// How many places are in use in each of the two pools, and how many there are.
+pub(crate) fn full() -> [Option<(u32, u32)>; 2] {
+    let base = BASE.load(Relaxed);
+    // SAFETY: the base `install` was given.
+    [POOL, NAMED_POOL].map(|pool| if base == 0 { None } else { unsafe { used(base, pool) } })
 }
 
 /// How full the pools are, for the log.

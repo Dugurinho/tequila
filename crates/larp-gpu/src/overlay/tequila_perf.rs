@@ -14,7 +14,7 @@
 //!   thread (`overlay::perf`), never on the swap-chain Present thread.
 //! - Static glass shell + drop shadow + ambient radial glows + Horizon Beam +
 //!   bilinearly downscaled Chrome Tequila logo are cached in a 2-slot
-//!   [`PERF_BACKDROP_CACHE`] keyed by `(w, h, scale, mode, theme)` so each 2 Hz
+//!   [`PERF_BACKDROP_CACHE`] keyed by `(w, h, scale, mode, theme)` so each 4 Hz
 //!   refresh only clones the compact corner canvas (~0.4–2.1 MB) and paints
 //!   fresh text, sparkline, and meters in ~0.4–1.2 ms off-thread.
 //! - Outputs premultiplied RGBA pixels uploaded once per dirty tick into a
@@ -103,13 +103,16 @@ pub(crate) struct LimiterInfo {
 }
 
 impl LimiterInfo {
-    /// `None` unless `d` is a problem ([`Diagnosis::is_problem`]).
+    /// `None` unless `d` is a problem ([`Diagnosis::is_problem`]) or the
+    /// idle power saver, whose figures look like one.
     pub(crate) fn from_diagnosis(d: &Diagnosis) -> Option<Self> {
         let tag = match d {
             Diagnosis::VramFull { .. } => VRAM_FULL,
             Diagnosis::LowMemory { shared: true, .. } => "SHARED FULL",
             Diagnosis::LowMemory { shared: false, .. } => "LOW MEMORY",
             Diagnosis::CompilingShaders { .. } => "SHADERS",
+            // Nothing is wrong, but the figures look as if something were.
+            Diagnosis::IdleSaver { .. } => "IDLE SAVER",
             Diagnosis::Measuring
             | Diagnosis::FrameCap { .. }
             | Diagnosis::GpuBound { .. }
@@ -421,6 +424,9 @@ pub(crate) struct PerfSnapshot {
     pub(crate) ray_reconstruction: bool,
     pub(crate) neural_rendering: bool,
     pub(crate) rt_active: bool,
+    /// The light of the last pictures was made of paths, and their reflections by Max Ray Tracing: at work, not only asked for.
+    pub(crate) path_tracing: bool,
+    pub(crate) max_ray_tracing: bool,
     pub(crate) hdr_active: bool,
     pub(crate) reflex_label: Option<String>,
     pub(crate) console_profile: &'static str,
@@ -471,6 +477,8 @@ impl Default for PerfSnapshot {
             ray_reconstruction: false,
             neural_rendering: false,
             rt_active: false,
+            path_tracing: false,
+            max_ray_tracing: false,
             hdr_active: false,
             reflex_label: None,
             console_profile: "XSX",
@@ -564,6 +572,166 @@ macro_rules! draw_text {
     };
 }
 pub(super) use draw_text;
+
+// ============================================================================
+// Feature pills: what is switched on, shared by all three sizes of F9
+// ============================================================================
+
+/// One active feature.
+#[derive(Clone, Debug)]
+pub(super) struct Pill {
+    pub(super) label: DrawText,
+    /// Said instead where the row is tight.
+    short: Option<DrawText>,
+    dot: [u8; 3],
+    /// All others give way before it does.
+    stays: bool,
+}
+
+impl PartialEq for Pill {
+    fn eq(&self, other: &Pill) -> bool {
+        (&*self.label, self.dot) == (&*other.label, other.dot)
+    }
+}
+
+pub(super) type Pills = smallvec::SmallVec<[Pill; 6]>;
+
+/// Said in full as long as there is room for anything.
+const STAY: [&str; 2] = ["PT", "Max RT"];
+
+/// The active features, the one to keep longest first.
+pub(super) fn feature_pills(snap: &PerfSnapshot) -> Pills {
+    let mut pills = Pills::new();
+    let mut add = |label: DrawText, short: Option<DrawText>, dot: [u8; 3]| pills.push(Pill { stays: STAY.contains(&&*label), label, short, dot });
+    if let Some(up) = snap.upscaler.as_deref()
+        && !up.is_empty()
+    {
+        let label = match snap.upscaler_preset.as_deref() {
+            Some(preset) if !preset.is_empty() => draw_text!("{up} {preset}"),
+            _ => draw_text!("{up}"),
+        };
+        add(label, None, [0x60, 0xA5, 0xFA]);
+    }
+    // (Each says what is at work by itself: with both on, both are there side by side, and RT and RR as ever.)
+    if snap.path_tracing {
+        add(draw_text!("PT"), None, [0xFB, 0x92, 0x3C]);
+    }
+    if snap.max_ray_tracing {
+        add(draw_text!("Max RT"), None, [0xFB, 0xBF, 0x24]);
+    }
+    if snap.rt_active {
+        add(draw_text!("RT"), None, [0xFB, 0xBF, 0x24]);
+    }
+    if snap.ray_reconstruction {
+        add(draw_text!("RR"), None, [0x22, 0xD3, 0xEE]);
+    }
+    if snap.neural_rendering {
+        add(draw_text!("NR"), None, [0x34, 0xD3, 0x99]);
+    }
+    if let Some(m) = snap.fg_multiplier
+        && m >= 1.2
+    {
+        add(draw_text!("FG {m:.0}\u{00D7}"), Some(draw_text!("{m:.0}\u{00D7}")), [0xF4, 0x72, 0xB6]);
+    }
+    if snap.hdr_active {
+        add(draw_text!("HDR"), None, [0xA7, 0x8B, 0xFA]);
+    }
+    // Native's AMD Anti-Lag 2, while the driver does it.
+    if snap.reflex_label.as_deref() == Some("AL2") {
+        add(draw_text!("AL2"), None, [0xF8, 0x71, 0x71]);
+    }
+    pills
+}
+
+/// A pill's measures before scaling.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct PillSize {
+    font: f32,
+    h: f32,
+    /// Room at both ends.
+    pad: f32,
+    dot: f32,
+    /// Between the dot and the label.
+    after_dot: f32,
+    /// Between two pills.
+    gap: f32,
+}
+
+impl PillSize {
+    /// The mini bar's.
+    pub(super) const STRIP: Self = Self { font: 11.5, h: 18.0, pad: 6.0, dot: 5.0, after_dot: 4.0, gap: 5.0 };
+    /// The panels'.
+    pub(super) const PANEL: Self = Self { font: 9.5, h: 14.0, pad: 5.0, dot: 4.0, after_dot: 3.0, gap: 3.0 };
+
+    /// The same letters with less room around them.
+    fn tight(self) -> Self {
+        Self { pad: self.pad - 1.5, dot: self.dot - 0.5, after_dot: self.after_dot - 0.5, gap: self.gap - 1.0, ..self }
+    }
+
+    fn pill_w(self, label: &str, s: f32) -> f32 {
+        let text = Canvas::measure_text(FontStyle::UiSemi, self.font * s, label).0;
+        (text + (2.0 * self.pad + self.dot + self.after_dot) * s).ceil()
+    }
+}
+
+/// The pills that fit a width, measured.
+pub(super) struct PillRow<'a> {
+    pills: smallvec::SmallVec<[(&'a str, [u8; 3], f32); 6]>,
+    size: PillSize,
+    pub(super) width: f32,
+}
+
+impl PillRow<'_> {
+    pub(super) fn is_empty(&self) -> bool {
+        self.pills.is_empty()
+    }
+}
+
+/// As many of the pills as go into `max_w` pixels at scale `s`: first with short
+/// labels, then with less room around them, and only then without the last ones. PT and Max RT go after all others.
+pub(super) fn fit_pills(pills: &[Pill], size: PillSize, s: f32, max_w: f32) -> PillRow<'_> {
+    let mut kept: smallvec::SmallVec<[&Pill; 9]> = pills.iter().collect();
+    while !kept.is_empty() {
+        for (short, size) in [(false, size), (true, size), (true, size.tight())] {
+            let gap = (size.gap * s).round();
+            let mut row = PillRow { pills: smallvec::SmallVec::new(), size, width: gap * (kept.len() - 1) as f32 };
+            for pill in &kept {
+                let label: &str = pill.short.as_ref().filter(|_| short).unwrap_or(&pill.label);
+                let w = size.pill_w(label, s);
+                row.pills.push((label, pill.dot, w));
+                row.width += w;
+            }
+            if row.width <= max_w {
+                return row;
+            }
+        }
+        kept.remove(kept.iter().rposition(|pill| !pill.stays).unwrap_or(kept.len() - 1));
+    }
+    PillRow { pills: smallvec::SmallVec::new(), size, width: 0.0 }
+}
+
+/// Draws a fitted row from `x` rightwards, centred on `cy`. `light`: on a light ground.
+pub(super) fn draw_pills(c: &mut Canvas, x: f32, cy: f32, s: f32, row: &PillRow<'_>, light: bool, text: [u8; 4]) {
+    let (fill, border) =
+        if light { ([15, 23, 42, 16], [15, 23, 42, 34]) } else { ([255, 255, 255, 18], [255, 255, 255, 38]) };
+    let size = row.size;
+    let h = (size.h * s).round();
+    let y = (cy - h * 0.5).round();
+    let line = s.round().max(1.0);
+    let mut x = x.floor();
+    for &(label, dot, w) in &row.pills {
+        c.fill_rounded_rect(Rect::new(x, y, w, h), h * 0.5, fill);
+        // (The stroke is centred on its path: half a line inside keeps it sharp.)
+        let edge = Rect::new(x + line * 0.5, y + line * 0.5, w - line, h - line);
+        c.stroke_rounded_rect(edge, edge.h * 0.5, line, border);
+        let d = size.dot * s;
+        c.fill_circle(x + size.pad * s + d * 0.5, y + h * 0.5, d * 0.5, rgba(dot, 255));
+        let font = size.font * s;
+        let top = text_top(y + h * 0.5, FontStyle::UiSemi, font, label).round();
+        c.draw_text(x + size.pad * s + d + size.after_dot * s, top, FontStyle::UiSemi, font, text, TextAlign::Left, label);
+        x += w + (size.gap * s).round();
+    }
+}
 
 // ============================================================================
 // Minimal Tequila F9: one translucent panel, a flowing column of sections
@@ -740,6 +908,16 @@ fn flow(pen: &mut Pen<'_>, snap: &PerfSnapshot, theme: &GlassTheme) {
     let r = pen.block(Section::Header, if full { 16.0 } else { 14.0 });
     if let Some(c) = pen.canvas.as_deref_mut() {
         paint_header(c, r, s, snap, theme);
+    }
+    if !full {
+        let pills = feature_pills(snap);
+        if !pills.is_empty() {
+            pen.gap(6.0);
+            let r = pen.block(Section::Config, 14.0);
+            if let Some(c) = pen.canvas.as_deref_mut() {
+                paint_pill_line(c, r, s, &pills, theme);
+            }
+        }
     }
     pen.gap(if full { 9.0 } else { 7.0 });
 
@@ -1124,12 +1302,18 @@ fn label_value(
 fn paint_header(c: &mut Canvas, r: Rect, s: f32, snap: &PerfSnapshot, theme: &GlassTheme) {
     let p = &theme.palette;
     let logo_w = (if snap.mode == HudMode::Simple { 14.0 } else { 16.0 }) * s * (TEQUILA_LOGO_W as f32 / TEQUILA_LOGO_H as f32);
-    let left = r.x + logo_w + 10.0 * s;
+    let mut left = r.x + logo_w + 10.0 * s;
     let font = 9.5 * s;
+    let version = draw_text!("v{}", snap.build_version);
     let stamp = if snap.mode == HudMode::Simple {
+        // The small card has its version at the left, beside the logo, and the sizes at the right.
+        let x = r.x + logo_w + 5.0 * s;
+        let y = text_top(r.center_y(), FontStyle::Numeric, font, &version);
+        c.draw_text(x, y, FontStyle::Numeric, font, rgba(p.fg_subtle, 235), TextAlign::Left, &version);
+        left = x + Canvas::measure_text(FontStyle::Numeric, font, &version).0 + 8.0 * s;
         build_compact_config_stamp(snap)
     } else {
-        draw_text!("v{}", snap.build_version)
+        version
     };
     let (tw, _) = Canvas::measure_text(FontStyle::Numeric, font, &stamp);
     let y = text_top(r.center_y(), FontStyle::Numeric, font, &stamp);
@@ -1154,24 +1338,7 @@ fn build_compact_config_stamp(snap: &PerfSnapshot) -> DrawText {
             _ => parts.append_part(format_args!("{} native", short_res(ow, oh))),
         }
     }
-    if let Some(ref up) = snap.upscaler
-        && !up.is_empty()
-    {
-        match &snap.upscaler_preset {
-            Some(pr) if !pr.is_empty() => parts.append_part(format_args!("{up} {pr}")),
-            _ => parts.append_part(format_args!("{up}")),
-        }
-    }
-    if let Some(mult) = snap.fg_multiplier
-        && mult >= 1.2
-    {
-        parts.append_part(format_args!("FG {mult:.0}\u{00D7}"));
-    }
-    if parts.is_empty() {
-        draw_text!("v{}", snap.build_version)
-    } else {
-        parts
-    }
+    parts
 }
 
 fn valid(v: Option<f32>) -> Option<f32> {
@@ -1244,44 +1411,21 @@ fn paint_config_line(c: &mut Canvas, r: Rect, s: f32, snap: &PerfSnapshot, theme
         (_, Some((ow, oh))) if ow > 0 => draw_text!("{ow}\u{00D7}{oh} {}", super::tr("perf.hud.native", "native")),
         _ => DrawText::default(),
     };
-    let mut feats = DrawText::default();
-    if let Some(ref up) = snap.upscaler
-        && !up.is_empty()
-    {
-        match &snap.upscaler_preset {
-            Some(pr) if !pr.is_empty() => feats.append_part(format_args!("{up} {pr}")),
-            _ => feats.append_part(format_args!("{up}")),
-        }
-    }
-    if snap.rt_active {
-        feats.append_part(format_args!("RT"));
-    }
-    if snap.ray_reconstruction {
-        feats.append_part(format_args!("RR"));
-    }
-    if snap.neural_rendering {
-        feats.append_part(format_args!("NR"));
-    }
-    if let Some(m) = snap.fg_multiplier
-        && m >= 1.2
-    {
-        feats.append_part(format_args!("FG {m:.0}\u{00D7}"));
-    }
-    if snap.hdr_active {
-        feats.append_part(format_args!("HDR"));
-    }
     let y = text_top(r.center_y(), FontStyle::Numeric, font, "0");
     let (rw, _) = Canvas::measure_text(FontStyle::Numeric, font, &res);
     c.draw_text(r.x, y, FontStyle::Numeric, font, rgba(p.fg_muted, 240), TextAlign::Left, &res);
-    if !feats.is_empty() {
-        let left = r.x + rw + 12.0 * s;
-        let (fw, _) = Canvas::measure_text(FontStyle::Numeric, font, &feats);
-        if left + fw <= r.right() {
-            c.draw_text(r.right(), y, FontStyle::Numeric, font, rgba(p.fg, 235), TextAlign::Right, &feats);
-        } else {
-            c.draw_text_ellipsis(left, y, r.right() - left, FontStyle::Numeric, font, rgba(p.fg, 235), &feats);
-        }
+    let pills = feature_pills(snap);
+    let taken = if res.is_empty() { 0.0 } else { rw + 8.0 * s };
+    let row = fit_pills(&pills, PillSize::PANEL, s, r.w - taken);
+    if !row.is_empty() {
+        draw_pills(c, r.right() - row.width, r.center_y(), s, &row, theme.is_light, rgba(p.fg, 240));
     }
+}
+
+/// The small card's row of features, under its header.
+fn paint_pill_line(c: &mut Canvas, r: Rect, s: f32, pills: &[Pill], theme: &GlassTheme) {
+    let row = fit_pills(pills, PillSize::PANEL, s, r.w);
+    draw_pills(c, r.x, r.center_y(), s, &row, theme.is_light, rgba(theme.palette.fg, 240));
 }
 
 fn paint_graph(c: &mut Canvas, r: Rect, s: f32, snap: &PerfSnapshot, theme: &GlassTheme) {
@@ -1364,6 +1508,7 @@ fn tag_title(tag: &str) -> DrawText {
         "SHARED FULL" => super::tr("perf.tag.shared_full", ""),
         "LOW MEMORY" => super::tr("perf.tag.low_memory", ""),
         "SHADERS" => super::tr("perf.tag.shaders", ""),
+        "IDLE SAVER" => super::tr("perf.tag.idle_saver", ""),
         _ => "",
     };
     if !translated.is_empty() {
@@ -1780,6 +1925,9 @@ impl PipelinePace {
     }
 }
 
+/// The longest time left that is shown, in seconds: a longer one is too uncertain to be of use.
+const LONGEST_ETA: f64 = 30.0 * 60.0;
+
 fn format_eta(seconds: f64) -> String {
     if !seconds.is_finite() || seconds <= 0.0 {
         return "<1s".to_owned();
@@ -1787,7 +1935,7 @@ fn format_eta(seconds: f64) -> String {
     let total = seconds.round() as u64;
     if total < 60 {
         format!("~{}s", total.max(1))
-    } else if total < 3600 {
+    } else {
         let mins = total / 60;
         let secs = total % 60;
         if secs == 0 {
@@ -1795,20 +1943,13 @@ fn format_eta(seconds: f64) -> String {
         } else {
             format!("~{mins}m {secs:02}s")
         }
-    } else {
-        let hours = total / 3600;
-        let mins = (total % 3600) / 60;
-        format!("~{hours}h {mins:02}m")
     }
 }
 
+/// The rate alone where more than [`LONGEST_ETA`] is left.
 fn format_pace(rate_per_sec: f64, eta_seconds: f64) -> String {
-    let eta = format_eta(eta_seconds);
-    if rate_per_sec >= 10.0 {
-        format!("{:.0}/s · {eta}", rate_per_sec)
-    } else {
-        format!("{:.1}/s · {eta}", rate_per_sec)
-    }
+    let rate = if rate_per_sec >= 10.0 { format!("{rate_per_sec:.0}/s") } else { format!("{rate_per_sec:.1}/s") };
+    if eta_seconds > LONGEST_ETA { rate } else { format!("{rate} · {}", format_eta(eta_seconds)) }
 }
 
 fn update_pipeline_pace(made: u64, total: u64) -> Option<String> {
@@ -2208,10 +2349,11 @@ pub(crate) mod tests {
             (Diagnosis::LowMemory { left: 1 << 30, shared: false }, Some("LOW MEMORY")),
             (Diagnosis::LowMemory { left: 0, shared: true }, Some("SHARED FULL")),
             (Diagnosis::CompilingShaders { left: 42 }, Some("SHADERS")),
+            (Diagnosis::IdleSaver { cap: 5 }, Some("IDLE SAVER")),
         ] {
             let info = LimiterInfo::from_diagnosis(&d);
             assert_eq!(info.as_ref().map(|i| i.tag), tag, "{d:?}");
-            assert_eq!(info.is_some(), d.is_problem(), "{d:?}");
+            assert_eq!(info.is_some(), d.is_problem() || matches!(d, Diagnosis::IdleSaver { .. }), "{d:?}");
             if let Some(info) = info {
                 assert_eq!(info.severity == LimiterSeverity::Danger, d.is_memory(), "{d:?}");
             }
@@ -2278,6 +2420,8 @@ pub(crate) mod tests {
             ray_reconstruction: true,
             neural_rendering: false,
             rt_active: true,
+            path_tracing: false,
+            max_ray_tracing: false,
             hdr_active: true,
             reflex_label: Some("Reflex".to_owned()),
             console_profile: "XSX",
@@ -2305,6 +2449,121 @@ pub(crate) mod tests {
                 warp_deg: 1.4,
             })),
         }
+    }
+
+    #[test]
+    fn feature_pills_say_what_is_on_and_give_way_from_the_end() {
+        let snap = PerfSnapshot { neural_rendering: true, ..sample_snapshot(HudMode::Full) };
+        let pills = feature_pills(&snap);
+        let said: Vec<&str> = pills.iter().map(|p| &*p.label).collect();
+        assert_eq!(said, ["DLSS K", "RT", "RR", "NR", "FG 2\u{00D7}", "HDR"]);
+        assert!(feature_pills(&PerfSnapshot::default()).is_empty());
+        let lag = feature_pills(&PerfSnapshot { reflex_label: Some("AL2".to_owned()), ..snap.clone() });
+        assert_eq!(lag.last().map(|p| &*p.label), Some("AL2"));
+        // PT and Max RT each by itself, side by side with both on, and nothing goes for them.
+        for (path_tracing, max_ray_tracing, rays) in
+            [(true, false, &["PT"][..]), (false, true, &["Max RT"]), (true, true, &["PT", "Max RT"]), (false, false, &[])]
+        {
+            let pills = feature_pills(&PerfSnapshot { path_tracing, max_ray_tracing, ..snap.clone() });
+            let said: Vec<&str> = pills.iter().map(|p| &*p.label).collect();
+            assert_eq!(said, [&["DLSS K"][..], rays, &["RT", "RR", "NR", "FG 2\u{00D7}", "HDR"]].concat());
+        }
+        assert!(feature_pills(&PerfSnapshot { fg_multiplier: Some(1.0), ..PerfSnapshot::default() }).is_empty());
+
+        for s in [0.5625, 1.0, 1.5, 2.25] {
+            let whole = fit_pills(&pills, PillSize::PANEL, s, f32::MAX).width;
+            let mut shown = pills.len();
+            let mut short = false;
+            let mut max_w = whole;
+            while max_w > 0.0 {
+                let row = fit_pills(&pills, PillSize::PANEL, s, max_w);
+                assert!(row.width <= max_w && row.pills.len() <= shown, "{s} {max_w}");
+                for (pill, &(label, ..)) in pills.iter().zip(&row.pills) {
+                    assert!(label == &*pill.label || pill.short.as_deref() == Some(label));
+                    short |= label != &*pill.label;
+                }
+                shown = row.pills.len();
+                max_w -= 1.0;
+            }
+            assert!(short && shown == 0, "{s}");
+        }
+    }
+
+    /// With everything on the features stay in their row, and PT and Max RT are in it side by side, in full, at every size.
+    #[test]
+    fn every_feature_at_once_stays_in_its_row() {
+        for (path_tracing, max_ray_tracing) in [(true, false), (false, true), (true, true)] {
+            let all = PerfSnapshot {
+                path_tracing,
+                max_ray_tracing,
+                neural_rendering: true,
+                fg_multiplier: Some(6.0),
+                reflex_label: Some("AL2".to_owned()),
+                ..sample_snapshot(HudMode::Simple)
+            };
+            let pills = feature_pills(&all);
+            let rays: Vec<&str> = [(path_tracing, "PT"), (max_ray_tracing, "Max RT")].iter().filter(|r| r.0).map(|r| r.1).collect();
+            for s in [0.5625, 0.75, 1.0, 1.5, 2.25, 3.0] {
+                for (mode, wide) in [(HudMode::Simple, SIMPLE_W), (HudMode::Full, FULL_W)] {
+                    let inner = (wide * s).round() - 2.0 * (pad_x(mode) * s).round();
+                    let res = if mode == HudMode::Full {
+                        Canvas::measure_text(FontStyle::Numeric, 10.5 * s, "1920\u{00D7}1080 \u{2192} 3440\u{00D7}1440").0 + 8.0 * s
+                    } else {
+                        0.0
+                    };
+                    let row = fit_pills(&pills, PillSize::PANEL, s, inner - res);
+                    let said: Vec<&str> = row.pills.iter().map(|p| p.0).collect();
+                    println!("{mode:?} {s}: {said:?}");
+                    assert!(row.width <= inner - res, "{mode:?} {s}");
+                    assert!(said.windows(rays.len()).any(|w| w == rays), "{mode:?} {s}: {said:?}");
+                    assert!(mode == HudMode::Full || said.starts_with(&["DLSS K"]), "{s}: {said:?}");
+                }
+            }
+        }
+    }
+
+    /// The small card's version is beside the logo and leaves the sizes their place; the full panel's stays at the right.
+    #[test]
+    fn the_small_card_has_its_version_at_the_left() {
+        let theme = GlassTheme::from_palette(OverlayPalette::SUNSET);
+        let of = |mode, build_version, sizes: Option<((u32, u32), (u32, u32))>| {
+            let snap = PerfSnapshot { build_version, render_size: sizes.map(|s| s.0), output_size: sizes.map(|s| s.1), ..sample_snapshot(mode) };
+            let mut c = Canvas::new(600, 40);
+            paint_header(&mut c, Rect::new(0.0, 0.0, 2.0 * 208.0, 28.0), 2.0, &snap, &theme);
+            let drawn: Vec<bool> = (0..600).map(|x| (0..40).any(|y| c.pixels[y * 600 + x][3] > 0)).collect();
+            drawn
+        };
+        let sizes = Some(((1280, 720), (3440, 1440)));
+        let version = of(HudMode::Simple, "1.2.0-rc3", None);
+        let (first, last) = (version.iter().position(|&d| d).unwrap(), version.iter().rposition(|&d| d).unwrap());
+        let logo = (2.0 * 14.0 * (TEQUILA_LOGO_W as f32 / TEQUILA_LOGO_H as f32)) as usize;
+        assert!((logo..logo + 20).contains(&first) && last < 208, "beside the logo ({logo}), in the left half: {first} to {last}");
+        let both = of(HudMode::Simple, "1.2.0-rc3", sizes);
+        assert_eq!(both[..=last], version[..=last], "the sizes change nothing of it");
+        assert!(both[last + 1..last + 9].iter().all(|d| !d), "room between the two");
+        assert!(both[last + 9..416].iter().any(|&d| d) && both[420..].iter().all(|d| !d), "the sizes are at the right");
+        let full = of(HudMode::Full, "1.2.0-rc3", sizes);
+        assert!(full.iter().position(|&d| d).unwrap() > 208);
+    }
+
+    #[test]
+    fn small_card_has_a_pill_row_only_when_a_feature_is_on() {
+        let theme = GlassTheme::from_palette(OverlayPalette::SUNSET);
+        let on = sample_snapshot(HudMode::Simple);
+        let off = PerfSnapshot {
+            upscaler: None,
+            ray_reconstruction: false,
+            rt_active: false,
+            hdr_active: false,
+            fg_multiplier: None,
+            ..on.clone()
+        };
+        let layout = |snap| HudLayout::compute(snap, 1920, 1080, 96, 1080, 100, &theme).unwrap();
+        let (on, off) = (layout(&on), layout(&off));
+        assert!(off.section(Section::Config).is_none());
+        let [header, row, hero] = [Section::Header, Section::Config, Section::Hero].map(|s| on.section(s).unwrap());
+        assert!(header.bottom() <= row.y && row.bottom() <= hero.y);
+        assert!(on.canvas_h > off.canvas_h);
     }
 
     #[test]
@@ -2679,7 +2938,7 @@ pub(crate) mod tests {
         let Some(out_path) = std::env::var_os("TEQUILA_F9_PREVIEW_OUT") else {
             return;
         };
-        let (w, h) = (1500u32, 860u32);
+        let (w, h) = (1500u32, 1430u32);
         let mut scene = preview_scene(w, h);
         let theme = GlassTheme::from_palette(OverlayPalette::SUNSET);
 
@@ -2725,6 +2984,45 @@ pub(crate) mod tests {
         c_alert.composite_onto(&mut scene, 960, 260);
         c_alert2.composite_onto(&mut scene, 960, 260 + c_alert.height as i32 + 4);
 
+        // Feature pills: everything on, the usual preset and nothing, on dark and light glass.
+        let every = |mode| PerfSnapshot { neural_rendering: true, ..sample_snapshot(mode) };
+        let none = |mode| PerfSnapshot {
+            upscaler: None,
+            upscaler_preset: None,
+            ray_reconstruction: false,
+            rt_active: false,
+            hdr_active: false,
+            fg_multiplier: None,
+            ..sample_snapshot(mode)
+        };
+        let light = GlassTheme::from_palette(OverlayPalette::parse("paper"));
+        let mut x = 10;
+        let native = PerfSnapshot {
+            render_size: Some((2560, 1440)),
+            output_size: Some((2560, 1440)),
+            upscaler_preset: Some("F".to_owned()),
+            ..every(HudMode::Full)
+        };
+        for (snap, theme) in [
+            (native, &theme),
+            (every(HudMode::Full), &light),
+            (none(HudMode::Full), &theme),
+        ] {
+            let (card, _) = render_perf_hud_with_layout(&snap, 1920, 1080, 96, 1080, 100, theme).unwrap();
+            card.composite_onto(&mut scene, x, 870);
+            x += card.width as i32 + 6;
+        }
+        let mut y = 870;
+        for (snap, theme) in [
+            (every(HudMode::Simple), &theme),
+            (every(HudMode::Simple), &light),
+            (none(HudMode::Simple), &theme),
+        ] {
+            let (card, _) = render_perf_hud_with_layout(&snap, 1920, 1080, 96, 1080, 100, theme).unwrap();
+            card.composite_onto(&mut scene, x, y);
+            y += card.height as i32 + 4;
+        }
+
         let rgb = scene.composite_over_rgb([0, 0, 0]);
         let png = encode_png_rgb(w, h, &rgb);
         let path = std::path::PathBuf::from(out_path);
@@ -2756,7 +3054,11 @@ pub(crate) mod tests {
         assert_eq!(format_eta(42.4), "~42s");
         assert_eq!(format_eta(120.0), "~2m");
         assert_eq!(format_eta(125.0), "~2m 05s");
-        assert_eq!(format_eta(3720.0), "~1h 02m");
+        // Up to 30 minutes the time is shown, and past that the rate alone.
+        assert_eq!(format_pace(12.0, 1799.0), "12/s · ~29m 59s");
+        assert_eq!(format_pace(12.0, 1800.0), "12/s · ~30m");
+        assert_eq!(format_pace(12.0, 1800.1), "12/s");
+        assert_eq!(format_pace(2.5, 5400.0), "2.5/s");
 
         let t0 = std::time::Instant::now();
         let mut pace = PipelinePace::new(100, 1000, t0);

@@ -19,17 +19,9 @@ pub fn safe_name(s: &str) -> bool {
     !s.is_empty()
         && s.len() <= 96
         && !s.starts_with('.')
-        && !s.ends_with(['.', ' '])
         && s.bytes()
             .all(|c| c.is_ascii_alphanumeric() || b"_.- ".contains(&c))
-        && !matches!(
-            s.split('.')
-                .next()
-                .unwrap_or("")
-                .to_ascii_lowercase()
-                .as_str(),
-            "aux" | "con" | "nul" | "prn"
-        )
+        && !crate::windows_reserved(s)
 }
 fn module(s: &str) -> Result<String, String> {
     let s = s.trim().to_ascii_lowercase();
@@ -170,7 +162,10 @@ pub fn profiles(mods: &Path) -> (Vec<Profile>, Vec<String>) {
     };
     for item in items.flatten() {
         let dir = item.path();
-        if !item.file_type().is_ok_and(|t| t.is_dir()) || dir.join("disabled.txt").exists() {
+        if !item.file_type().is_ok_and(|t| t.is_dir())
+            || dir.join("disabled.txt").exists()
+            || !holds_profile(&dir)
+        {
             continue;
         }
         let id = item.file_name().to_string_lossy().to_ascii_lowercase();
@@ -181,6 +176,20 @@ pub fn profiles(mods: &Path) -> (Vec<Profile>, Vec<String>) {
     }
     profiles.sort_by_key(|p| (std::cmp::Reverse(p.priority), p.id.clone()));
     (profiles, issues)
+}
+
+/// Whether a folder under `compat` has anything of a profile. Turning a package off leaves its folders behind, empty, and `patches` is read on its own.
+fn holds_profile(dir: &Path) -> bool {
+    std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .any(|entry| match entry.file_type() {
+            Ok(t) if t.is_dir() => {
+                !entry.file_name().eq_ignore_ascii_case("patches") && holds_profile(&entry.path())
+            }
+            _ => true,
+        })
 }
 
 /// Keep the user's order for unrelated modules. Only explicit same-folder prerequisites move.
@@ -228,6 +237,31 @@ mod tests {
     use super::*;
     fn profile(s: &str) -> Profile {
         Profile::parse(".".into(), "demo.asi".into(), s).unwrap()
+    }
+    #[test]
+    fn a_folder_left_empty_is_no_profile() {
+        let dir = std::env::temp_dir().join(format!("tq-profiles-{}", std::process::id()));
+        for empty in ["compat/gone/shaders", "compat/patched/patches"] {
+            std::fs::create_dir_all(dir.join(empty)).unwrap();
+        }
+        std::fs::write(dir.join("compat/patched/patches/a.patch"), b"x").unwrap();
+        std::fs::create_dir_all(dir.join("compat/real")).unwrap();
+        std::fs::write(dir.join("compat/real/profile.ini"), b"priority=1").unwrap();
+        let ids: Vec<_> = profiles(&dir).0.into_iter().map(|p| p.id).collect();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(ids, ["real"]);
+    }
+
+    #[test]
+    fn device_names_are_unsafe() {
+        for name in [
+            "CON", "prn.asi", "Aux.dll", "nul", "com1", "COM9.asi", "lpt1.dll", "LPT9",
+        ] {
+            assert!(!safe_name(name), "{name}");
+        }
+        for name in ["console.asi", "com10.dll", "lpt.asi", "nullable"] {
+            assert!(safe_name(name), "{name}");
+        }
     }
     #[test]
     fn guards() {

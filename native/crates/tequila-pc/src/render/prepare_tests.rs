@@ -9,6 +9,11 @@ use crate::render::testgpu::Gpu;
 /// The other process of [`another_process_compiles_what_is_missing`]: its folder.
 const OTHER: &str = "TEQUILA_TEST_COMPILES";
 
+/// Windows' file is taken for good whatever it has: what is made here is too little to say.
+fn by_another(other: Command, look: &mut dyn FnMut(Far) -> bool) -> Result<(bool, Option<Place>), String> {
+    super::by_another(other, look, &|_, _| true)
+}
+
 #[test]
 fn as_many_compile_as_there_is_memory_for() {
     const GIB: u64 = 1 << 30;
@@ -18,12 +23,17 @@ fn as_many_compile_as_there_is_memory_for() {
 
 #[test]
 fn a_preparation_goes_by_our_own_programs_and_lists() {
-    let of = goes_by(b"a card", "0123:7");
+    let of = goes_by(b"a card", "0123:7", false, b"");
     let has = |part: &[u8]| of.windows(part.len()).any(|w| w == part);
     assert!(of.starts_with(b"a card") && has(OFTEN) && has(created::MET) && has(b"0123:7"));
     assert!(has(&super::super::pack::ours().to_le_bytes()), "a version with other programs of its own prepares again");
     assert!(has(&super::super::renewed::named().to_le_bytes()), "and one with newer programs, or another choice of them");
     assert_eq!(has(b"static aniso 16"), super::super::samplers::programs_finer(), "other samplers in programs are other pipelines");
+    let listed = goes_by(b"a card", "0123:7", true, b"");
+    assert!(listed.starts_with(&of) && listed.len() > of.len(), "shadows kept without their depth bias have other names");
+    let packed = goes_by(b"a card", "0123:7", false, b"mesh pack 1");
+    let packed_all = goes_by(b"a card", "0123:7", false, b"mesh pack all");
+    assert!(packed.starts_with(&of) && packed.len() > of.len() && packed_all != packed, "packed mesh pairs have other names");
 }
 
 #[test]
@@ -78,6 +88,76 @@ fn nothing_is_missing_only_for_what_was_looked_at() {
     let _ = std::fs::remove_dir_all(&folder);
 }
 
+/// A preparation in `folder` of so many pipelines for a card of NVIDIA's, and what is made of it with Windows' file so long.
+fn concludes(folder: &Path, names: u64, bytes: u64, whole: bool) -> (bool, Option<(u64, Place)>) {
+    let mut head = [1; compiled::HEAD];
+    head[8..12].copy_from_slice(&crate::render::driver_profile::NVIDIA.to_le_bytes());
+    let place = Place { name: "a".into(), made: 5, bytes };
+    let finished = Finished::open(folder, &head, &place).unwrap();
+    (0..names).for_each(|n| finished.add(n.into()));
+    drop(finished);
+    std::fs::write(folder.join(compiled::LIST), [1; 64]).unwrap();
+    let ready = Ready::new(folder, Path::new("game.exe"), b"card", &[]);
+    ready.no_longer();
+    let relied_on = ready.conclude(&head, Some(&place), whole);
+    (relied_on, ready.said())
+}
+
+#[test]
+fn nothing_counts_as_finished_that_windows_has_no_room_for() {
+    let folder = test_folder("conclude");
+    let _ = std::fs::remove_dir_all(&folder);
+    std::fs::create_dir_all(&folder).unwrap();
+    let place = |bytes| Place { name: "a".into(), made: 5, bytes };
+    let names = || folder.join("finished-a.bin").exists();
+    let nowhere = Place { name: String::new(), made: 0, bytes: 0 };
+    // It stays as it was made: the next start makes it all once more.
+    assert_eq!(concludes(&folder, 5000, 4096, true), (false, None));
+    assert!(!names());
+    // That helped.
+    assert_eq!(concludes(&folder, 5000, 50 << 20, true), (true, Some((64, place(50 << 20)))));
+    assert!(names() && !folder.join("ungrown-a.bin").exists());
+    // It did not: then the driver's own file is used, and no start compiles before play for it again.
+    assert_eq!(concludes(&folder, 5000, 4096, true), (false, None));
+    assert_eq!(concludes(&folder, 5000, 4096, true), (false, Some((64, nowhere))));
+    // Broken off, nothing is said either way, but the names go.
+    std::fs::remove_file(folder.join("ungrown-a.bin")).unwrap();
+    assert_eq!(concludes(&folder, 5000, 4096, false), (false, None));
+    assert!(!names());
+    // Too few to say anything.
+    assert_eq!(concludes(&folder, 10, 4096, true), (true, Some((64, place(4096)))));
+    // All of `pipelines.bin` is there, and Windows has far too little for that: only where everything was gone through.
+    std::fs::File::create(folder.join(compiled::CODE)).unwrap().set_len(MIN_CODE_FOR_CACHE_RATIO).unwrap();
+    assert_eq!(concludes(&folder, 5000, 2 << 20, false), (true, None));
+    assert!(names());
+    assert_eq!(concludes(&folder, 5000, 2 << 20, true), (false, None));
+    // Without a file of Windows' it is as it was.
+    let ready = Ready::new(&folder, Path::new("game.exe"), b"card", &[]);
+    assert!(!ready.conclude(&[1; compiled::HEAD], None, true));
+    assert_eq!(ready.check(), ReadyState::WithoutWindowsCache);
+    // Whoever has it looked at again has the one time again, too.
+    assert!(folder.join("ungrown-a.bin").exists() && gone_from(&folder, false).unwrap() == 2 && !folder.join("ungrown-a.bin").exists());
+    std::fs::remove_dir_all(folder).unwrap();
+}
+
+#[test]
+fn a_marker_of_an_earlier_version_is_looked_at_again_once() {
+    let folder = test_folder("ready-versions");
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(folder.join(compiled::LIST), [1; 64]).unwrap();
+    let ready = Ready::new(&folder, Path::new("game.exe"), b"card", &[]);
+    ready.say(None).unwrap();
+    let new = std::fs::read(&ready.file).unwrap();
+    for old in [b"HPCDONE2", b"HPCDONE3", b"HPCDONE4"] {
+        std::fs::write(&ready.file, [&old[..], &new[Ready::TAG.len()..]].concat()).unwrap();
+        assert_eq!(ready.check(), ReadyState::Missing);
+        ready.no_longer();
+        ready.say(None).unwrap();
+        assert_eq!(ready.check(), ReadyState::WithoutWindowsCache);
+    }
+    std::fs::remove_dir_all(folder).unwrap();
+}
+
 #[test]
 fn windows_cache_ratio_keeps_driver_cache_when_truncated() {
     const MIB: u64 = 1 << 20;
@@ -99,8 +179,9 @@ fn each_choice_of_the_players_has_a_marker_of_its_own() {
     std::fs::create_dir_all(&folder).unwrap();
     let (card, other) = ([7; compiled::HEAD], [8; compiled::HEAD]);
     let list = |card: [u8; compiled::HEAD], entries: usize| std::fs::write(folder.join(compiled::LIST), [&card[..], &vec![1; 48 * entries]].concat()).unwrap();
-    let plain = |program: &str, card: &[u8], seconds: &str| Ready::new(&folder, Path::new(program), &goes_by(card, seconds), &[]);
-    let of = |card: [u8; compiled::HEAD], seconds: &str| plain("game.exe", &card, seconds).choices(seconds, card);
+    let plain = |program: &str, card: &[u8], seconds: &str, pack: &[u8]| Ready::new(&folder, Path::new(program), &goes_by(card, seconds, false, pack), &[]);
+    let of = |card: [u8; compiled::HEAD], seconds: &str| plain("game.exe", &card, seconds, b"").choices(seconds, b"", card);
+    let of_pack = |card: [u8; compiled::HEAD], pack: &[u8]| plain("game.exe", &card, "", pack).choices("", pack, card);
     let start = |ready: &Ready| {
         let state = ready.check();
         if state == Missing {
@@ -113,15 +194,17 @@ fn each_choice_of_the_players_has_a_marker_of_its_own() {
     // There and back: each is looked at once.
     let states = ["", "0123:80", "", "0123:80", ""].map(|seconds| start(&of(card, seconds)));
     assert_eq!(states, [Missing, Missing, WithoutWindowsCache, WithoutWindowsCache, WithoutWindowsCache]);
+    let pack_states = [b"".as_slice(), b"mesh pack 1", b"mesh pack all", b"", b"mesh pack 1"].map(|pack| start(&of_pack(card, pack)));
+    assert_eq!(pack_states, [WithoutWindowsCache, Missing, Missing, WithoutWindowsCache, WithoutWindowsCache]);
     // As it was before, with one marker, every change is.
-    assert_eq!(["", "0123:80", "", "0123:80"].map(|seconds| start(&plain("game.exe", &card, seconds))), [Missing; 4]);
+    assert_eq!(["", "0123:80", "", "0123:80"].map(|seconds| start(&plain("game.exe", &card, seconds, b""))), [Missing; 4]);
     // Some of what is kept was lost: what one choice compiles anew does not speak for the other, however long the list is then.
     list(card, 3);
     assert_eq!(start(&of(card, "")), Missing);
     list(card, 9);
-    assert_eq!((start(&of(card, "")), of(card, "0123:80").check()), (WithoutWindowsCache, Missing));
+    assert_eq!((start(&of(card, "")), of(card, "0123:80").check(), of_pack(card, b"mesh pack 1").check()), (WithoutWindowsCache, Missing, Missing));
     // Another driver's start takes away what the first one's say, the one marker of before too: the files are begun anew behind it.
-    let before = plain("game.exe", &card, "0123:80");
+    let before = plain("game.exe", &card, "0123:80", b"");
     start(&before);
     assert_eq!((before.check(), of(card, "").check()), (WithoutWindowsCache, WithoutWindowsCache));
     of(other, "").no_longer();
@@ -133,7 +216,7 @@ fn each_choice_of_the_players_has_a_marker_of_its_own() {
     assert_eq!(of(card, "").check(), Missing);
     assert_eq!((start(&of(other, "")), start(&of(other, ""))), (Missing, WithoutWindowsCache));
     // The same choices of a program at another path, whose marker stays when this one's go.
-    let elsewhere = plain("other.exe", &other, "").choices("", other);
+    let elsewhere = plain("other.exe", &other, "", b"").choices("", b"", other);
     assert_eq!(start(&elsewhere), Missing);
     of(other, "").no_longer();
     assert_eq!((of(other, "").check(), elsewhere.check()), (Missing, WithoutWindowsCache));
@@ -226,14 +309,15 @@ fn compiler_and_game_share_the_sampler_probe_with_either_cache() {
             assert_eq!(on_compiler.len(), 2, "{events:?}");
             assert_eq!(on_compiler[1], "wake", "cache policy must precede the first compiler wake");
             match mode.as_str() {
-                "auto" => {
+                "probe" => {
                     let on_probe: Vec<_> = events.iter().take_while(|(_, id)| *id != compiler).map(|&(op, _)| op).collect();
                     let expected: &[&str] = if finished.is_some() { &["disable", "wake"] } else { &["disable", "wake", "enable"] };
                     assert_eq!(on_probe, expected, "the driver's own file is off before the probe wakes the driver");
                     assert_eq!(events.len(), on_probe.len() + 2);
                     assert_eq!(on_compiler[0], if finished.is_some() { "disable" } else { "keep" });
                 }
-                "rollback" | "keep" => assert_eq!(events, [("keep", compiler), ("wake", compiler)]),
+                // No second device unless it is asked for, and the driver's own file stays while everything is compiled (#116).
+                "auto" | "off" | "keep" => assert_eq!(events, [("keep", compiler), ("wake", compiler)]),
                 "disable" => assert_eq!(events, [("disable", compiler), ("wake", compiler)]),
                 _ => unreachable!(),
             }
@@ -246,7 +330,7 @@ fn compiler_and_game_share_the_sampler_probe_with_either_cache() {
         return;
     }
     // Cache control and the driver's sampler table both outlive an individual pipeline.
-    for mode in ["auto", "rollback", "keep", "disable"] {
+    for mode in ["auto", "off", "probe", "keep", "disable"] {
         let folder = test_folder("cache-probe");
         let run = |compile: &str| {
             let mut command = Command::new(std::env::current_exe().unwrap());
@@ -257,8 +341,8 @@ fn compiler_and_game_share_the_sampler_probe_with_either_cache() {
                 .env(COMPILES, compile)
                 .env_remove(PROBE)
                 .env_remove("LARP_PC_DRIVER_CACHE");
-            if mode == "rollback" {
-                command.env(PROBE, "0");
+            if mode == "off" || mode == "probe" {
+                command.env(PROBE, if mode == "probe" { "1" } else { "0" });
             } else if compile == "one" && mode != "auto" {
                 command.env("LARP_PC_DRIVER_CACHE", if mode == "disable" { "0" } else { "1" });
             }
@@ -444,17 +528,26 @@ fn mixed_compiler_jobs() {
         (1, 1, 0, Data::of(VERTEX).written(), vertex),
         (2, 3, 0, Data::of(COMPUTE).written(), compute),
     ]));
-    let drawn: Vec<_> = (1..=8).map(|mask| {
+    let mut drawn: Vec<_> = (1..=8).map(|mask| {
         let mut g = created::plain();
         g.depth_format = DXGI_FORMAT_D32_FLOAT;
         g.sample_mask = mask;
         g.topology = if mask % 2 == 0 { TOPOLOGY_RECTANGLES } else { D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE.0 };
         (Pipeline { compute: None, vertex: Some(1), mesh: None, pixel: None, form: 0, graphics: Some(g) }, false)
     }).collect();
+    // Each of them as three shadows, which differ in their depth bias alone: one more each to compile where the list sets that, three where it does not.
+    let shadows: Vec<_> = [0.5, 0.25, 0.125].iter().flat_map(|&clamp| drawn[..8].iter().cloned().map(move |(mut of, quad)| {
+        if let Some(g) = &mut of.graphics {
+            g.rasterizer.DepthBiasClamp = clamp;
+        }
+        (of, quad)
+    })).collect();
+    let all_made = 9 + if crate::render::list_bias::on(&gpu.device) { 8 } else { shadows.len() as u32 };
+    drawn.extend(shadows);
     let folder = test_folder("mixed-compile");
     let kept = Compiled::open(&folder, compiled::card(&gpu.device).unwrap()).unwrap();
     let pipelines = Pipelines::with(&gpu.device, pack.clone(), 0, Some(kept)).unwrap().finishing(None);
-    for expected in [9, 0] {
+    for expected in [all_made, 0] {
         let last = std::cell::Cell::new(Far::default());
         all(&pipelines, &pack, &[], drawn.clone(), 4, When::Before, None, &std::collections::HashMap::new(), &|far| { last.set(far); true }).unwrap();
         let far = last.get();
@@ -1117,6 +1210,38 @@ fn a_driver_that_does_not_come_back_is_noticed() {
     assert_eq!((at(3605, 1), at(3606, 2)), (3, 0));
     // Whoever started that process goes on as after a crash.
     assert!(crashed(ExitStatus::from_raw(STOOD_STILL)));
+}
+
+#[test]
+fn a_driver_that_refuses_everything_is_noticed() {
+    use windows::Win32::Foundation::{E_INVALIDARG, E_OUTOFMEMORY};
+    let why = |of: windows::core::HRESULT| format!("mesh 1 with pixel 2: the card refuses it: {}", windows::core::Error::from_hresult(of));
+    assert!(for_memory(&why(E_OUTOFMEMORY)) && !for_memory(&why(E_INVALIDARG)));
+    assert!(refuses(REFUSED, false, || true));
+    // A few of them, one that was made, or a PC that has none left.
+    assert!(!refuses(REFUSED - 1, false, || true) && !refuses(5000, true, || true) && !refuses(5000, false, || false));
+}
+
+/// The process that compiles ends because the driver refuses everything: nobody starts another, and the reason is said. (It needs no card.)
+#[test]
+fn nobody_goes_on_where_the_driver_refuses_everything() {
+    const REFUSED_AT: &str = "TEQUILA_TEST_REFUSES";
+    if let Some(starts) = std::env::var_os(REFUSED_AT) {
+        let before = std::fs::read(&starts).unwrap_or_default();
+        std::fs::write(&starts, [&before[..], b"x"].concat()).unwrap();
+        ByGame::handed().unwrap().goes_on(Far { looked: 200, missing: 150, made: 130, ..Far::default() });
+        gone(REFUSES);
+    }
+    let folder = test_folder("refuses");
+    std::fs::create_dir_all(&folder).unwrap();
+    let starts = folder.join("starts");
+    let mut other = Command::new(std::env::current_exe().unwrap());
+    other.args(["--exact", "render::prepare::tests::nobody_goes_on_where_the_driver_refuses_everything", "--test-threads=1"]);
+    other.env(REFUSED_AT, &starts).stdout(std::process::Stdio::null());
+    let why = by_another(other, &mut |_| true).map(|(whole, _)| whole).unwrap_err();
+    assert!(why.contains("clean installation"), "{why}");
+    assert_eq!(std::fs::read(&starts).unwrap(), b"x");
+    let _ = std::fs::remove_dir_all(&folder);
 }
 
 #[test]

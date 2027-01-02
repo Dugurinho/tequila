@@ -2,7 +2,6 @@
 //! process and Native's render/cvv.rs. This module must have no launcher or game state.
 //! From Darner's native/card.rs and nvapi.rs (GPL-3.0-or-later).
 
-use std::cmp::Reverse;
 use std::ffi::c_void;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
@@ -101,7 +100,9 @@ pub(crate) fn name_of(said: &DXGI_ADAPTER_DESC1) -> String {
 
 /// DXGI can list an integrated GPU ahead of an external one, even for HIGH_PERFORMANCE.
 /// Use only the descriptor here: probing UMA with a device would open the wrong GPU first.
-fn preference(desc: &DXGI_ADAPTER_DESC1) -> (bool, Reverse<usize>) {
+/// Between cards that are not integrated Windows' order stands, which is also the player's choice in its
+/// graphics settings: the one with more memory need not be the faster one (an RTX 3090 beside an RTX 5080).
+fn comes_last(desc: &DXGI_ADAPTER_DESC1) -> bool {
     let vram = desc.DedicatedVideoMemory;
     let name = || name_of(desc).to_ascii_lowercase().replace("(tm)", "").replace('™', "");
     let integrated = match desc.VendorId {
@@ -121,7 +122,7 @@ fn preference(desc: &DXGI_ADAPTER_DESC1) -> (bool, Reverse<usize>) {
         }
         _ => false,
     };
-    (integrated || vram < 2 << 30, Reverse(vram))
+    integrated || vram < 2 << 30
 }
 
 /// Keep the menu's numbering in DXGI order. A preference is a first try, while
@@ -141,8 +142,8 @@ pub(crate) fn order<T>(cards: &[(T, DXGI_ADAPTER_DESC1)], which: Option<usize>, 
             None => tracing::warn!("PC renderer: no card #{n} on this PC, trying the available adapters"),
         }
     } else {
-        // Stable for equal cards: keep Windows' preference as the final tie-breaker.
-        order.sort_by_cached_key(|&i| preference(&cards[i].1));
+        // Stable: within the two groups Windows' order stays.
+        order.sort_by_cached_key(|&i| comes_last(&cards[i].1));
     }
     Ok(order)
 }
@@ -192,7 +193,7 @@ fn is_off(value: Option<&str>) -> bool {
 }
 
 /// (Wine calls itself an older Windows.)
-fn on_wine() -> bool {
+pub(super) fn on_wine() -> bool {
     use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
     // SAFETY: plain lookups in ntdll, always loaded.
     unsafe {
@@ -224,24 +225,104 @@ pub(crate) fn ask_windows() {
     }
 }
 
+/// What `LARP_PC_RENDER_GPU_UPLOAD` says: `0` as if Windows had no such heaps, `1` to take them whatever was found before ([`remember`]).
+fn wanted(value: Option<&str>) -> Option<bool> {
+    match value?.trim().to_ascii_lowercase().as_str() {
+        "0" | "off" => Some(false),
+        "1" | "on" => Some(true),
+        _ => None,
+    }
+}
+
+fn asked_for() -> Option<bool> {
+    static ASKED: OnceLock<Option<bool>> = OnceLock::new();
+    *ASKED.get_or_init(|| wanted(std::env::var("LARP_PC_RENDER_GPU_UPLOAD").ok().as_deref()))
+}
+
+/// Where it is written down that Windows moves such heaps out of the card although there is room: one line, [`Pc::line`].
+fn note() -> Option<std::path::PathBuf> {
+    std::env::var_os("LOCALAPPDATA").filter(|dir| !dir.is_empty()).map(|dir| std::path::PathBuf::from(dir).join("larp").join("upload-heaps-astray.txt"))
+}
+
+/// What that was found with. With another Windows, driver or card the heaps get their chance again.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Pc {
+    build: u32,
+    driver: u64,
+    vendor: u32,
+    card: u32,
+}
+
+impl Pc {
+    fn of(device: &ID3D12Device) -> Option<Pc> {
+        // SAFETY: plain queries on a live device and on the adapter it was made of.
+        unsafe {
+            let factory: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).ok()?;
+            let adapter: IDXGIAdapter1 = factory.EnumAdapterByLuid(device.GetAdapterLuid()).ok()?;
+            let said = adapter.GetDesc1().ok()?;
+            let driver = adapter.CheckInterfaceSupport(&IDXGIDevice::IID).ok()? as u64;
+            Some(Pc { build: windows_build()?, driver, vendor: said.VendorId, card: said.DeviceId })
+        }
+    }
+
+    fn line(&self) -> String {
+        format!("1 {} {:016x} {:04x}:{:04x}", self.build, self.driver, self.vendor, self.card)
+    }
+}
+
+/// Whether the note is about this device. It is read once: what is found during a game counts from the next start on.
+fn astray(device: &ID3D12Device) -> bool {
+    static NOTE: OnceLock<Option<String>> = OnceLock::new();
+    static KNOWN: std::sync::Mutex<Option<(u64, bool)>> = std::sync::Mutex::new(None);
+    let Some(note) = NOTE.get_or_init(|| std::fs::read_to_string(note()?).ok()) else { return false };
+    // SAFETY: a plain query on a live device.
+    let id = luid(unsafe { device.GetAdapterLuid() });
+    let mut known = KNOWN.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    match *known {
+        Some((of, is)) if of == id => is,
+        _ => known.insert((id, Pc::of(device).is_some_and(|pc| note.trim() == pc.line()))).1,
+    }
+}
+
+/// Writes down that Windows moves this device's upload heaps out of the card although there is room. From the next start on their work is done by
+/// copies ([`Upload::Staged`]).
+#[allow(dead_code)] // (The renderer's: the launcher's build only reads it.)
+pub(crate) fn remember(device: &ID3D12Device) -> Result<(), String> {
+    let (file, pc) = note().zip(Pc::of(device)).ok_or("the PC or its folder for such notes is not known")?;
+    let write = || {
+        std::fs::create_dir_all(file.parent().unwrap_or(&file))?;
+        std::fs::write(&file, pc.line())
+    };
+    write().map_err(|e: std::io::Error| format!("{}: {e}", file.display()))
+}
+
+/// Whether that may be looked for: not if the player wants these heaps.
+#[allow(dead_code)]
+pub(crate) fn may_give_up() -> bool {
+    asked_for() != Some(true)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum WindowsUpload {
     Supported,
     Missing,
     QueryFailed(i32),
     Masked,
+    /// Windows has them, and moves them out of the card although there is room ([`remember`]).
+    Astray,
 }
 
 pub(crate) fn windows_upload(device: &ID3D12Device) -> WindowsUpload {
-    static MASKED: OnceLock<bool> = OnceLock::new();
-    if *MASKED.get_or_init(|| std::env::var("LARP_PC_RENDER_GPU_UPLOAD").is_ok_and(|v| matches!(v.trim(), "0" | "off"))) {
+    if asked_for() == Some(false) {
         return WindowsUpload::Masked;
     }
     let mut said = D3D12_FEATURE_DATA_D3D12_OPTIONS16::default();
     // SAFETY: the size and type match OPTIONS16.
     match unsafe { device.CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS16, (&raw mut said).cast(), size_of_val(&said) as u32) } {
         Err(e) => WindowsUpload::QueryFailed(e.code().0),
-        Ok(()) if said.GPUUploadHeapSupported.as_bool() => WindowsUpload::Supported,
+        Ok(()) if said.GPUUploadHeapSupported.as_bool() => {
+            if may_give_up() && astray(device) { WindowsUpload::Astray } else { WindowsUpload::Supported }
+        }
         Ok(()) => WindowsUpload::Missing,
     }
 }
@@ -269,7 +350,8 @@ fn without_rebar(build: Option<u32>, windows: WindowsUpload, why: &Refusal) -> b
     matches!(windows, WindowsUpload::Missing) && (matches!(why, Refusal::Small(_)) || build.is_some_and(|build| build >= ITSELF))
 }
 
-/// What to do about it, for the player: it goes behind the card's name.
+/// What to do about it, for the player: it goes behind the card's name. (All of these name the last version with Classic, by which the launcher knows
+/// to offer it: `rebar-notice.js`.)
 fn turn_rebar_on(vendor: u32) -> String {
     let (see, card) = match vendor {
         NVIDIA => (
@@ -281,7 +363,27 @@ fn turn_rebar_on(vendor: u32) -> String {
     };
     format!(
         "runs without Resizable BAR, and the Native version needs it. Turn it on in the BIOS: Resizable BAR and Above 4G Decoding on, CSM off. \
-         Then look whether it works: {see}. If it is on in the BIOS and does not work, update the BIOS.{card} Until then the game runs in Classic."
+         Then look whether it works: {see}. If it is on in the BIOS and does not work, update the BIOS.{card} Until then Tequila 2.0.0-legacy still plays on this PC."
+    )
+}
+
+/// The largest window on a card's memory that a card with more than this was found to have (64 GB of 72, issue 391). Windows and NVIDIA's driver
+/// then refuse, as when there is none.
+const LARGEST_WINDOW: u64 = 64 << 30;
+
+/// Whether the card has more memory than such a window can show, and nothing says that Resizable BAR is off: the BIOS cannot help then.
+fn larger_than_window(vendor: u32, vram: u64, why: &Refusal) -> bool {
+    vendor == NVIDIA && vram > LARGEST_WINDOW && matches!(why, Refusal::Status(_))
+}
+
+/// What such a card is told: it goes behind the card's name.
+fn window_too_small(vram: u64) -> String {
+    format!(
+        "has {} GiB of memory, and cards with more than {} GiB may show the processor only a part of it even with Resizable BAR on. Windows and the \
+         driver then refuse what the Native version needs. If NVIDIA Control Panel, Help, System Information says \"Resizable BAR: Yes\", no BIOS \
+         setting changes this. Tequila 2.0.0-legacy still plays on this PC.",
+        vram >> 30,
+        LARGEST_WINDOW >> 30
     )
 }
 
@@ -299,7 +401,7 @@ fn diagnostic(build: Option<u32>, refused: bool, windows: WindowsUpload, why: Re
         WindowsUpload::Missing => text.push_str("The device reports no GPU_UPLOAD support. "),
         WindowsUpload::QueryFailed(hr) => text.push_str(&format!("The GPU_UPLOAD feature query failed (OPTIONS16, {hr:#010x}). ")),
         WindowsUpload::Masked => text.push_str("GPU_UPLOAD is disabled by LARP_PC_RENDER_GPU_UPLOAD. "),
-        WindowsUpload::Supported => unreachable!(),
+        WindowsUpload::Supported | WindowsUpload::Astray => unreachable!(),
     }
     match why {
         Refusal::OtherVendor => text.push_str("Check Resizable BAR in the BIOS and the graphics driver."),
@@ -309,7 +411,7 @@ fn diagnostic(build: Option<u32>, refused: bool, windows: WindowsUpload, why: Re
         Refusal::Status(code) => text.push_str(&format!("NVIDIA's driver does not offer it either: NvAPI_D3D12_QueryCpuVisibleVidmem returned {code}.")),
         Refusal::Small(bytes) => text.push_str(&format!("NVIDIA's driver shows only {} MiB of the card's memory (more than 256 MiB required): Resizable BAR is not active. It has to be on in the BIOS, and the card's own firmware has to support it.", bytes >> 20)),
     }
-    text.push_str(" You can continue in Classic.");
+    text.push_str(" Tequila 2.0.0-legacy still plays on this PC.");
     text
 }
 
@@ -373,6 +475,8 @@ pub(crate) enum Upload {
     Windows,
     Nvidia((u64, CreateHeap)),
     Shared,
+    /// As with `Shared`, but nobody asked: the card's own memory in place did not stay on the card.
+    Staged,
 }
 
 impl Upload {
@@ -381,6 +485,7 @@ impl Upload {
             Self::Windows => "Windows GPU_UPLOAD".into(),
             Self::Nvidia((bytes, _)) => format!("NVIDIA CPU-visible VRAM ({} MiB)", bytes >> 20),
             Self::Shared => "shared system memory (very slow, asked for with LARP_PC_RENDER_SHARED=1)".into(),
+            Self::Staged => "copies to its own memory, as Windows moved GPU upload heaps out of it before (LARP_PC_RENDER_GPU_UPLOAD=1 takes them all the same)".into(),
         }
     }
 }
@@ -405,6 +510,10 @@ fn probe(windows: WindowsUpload, vendor: u32, asked: bool, query: impl FnOnce() 
     if windows == WindowsUpload::Supported {
         return Ok(Upload::Windows);
     }
+    // (Not NVIDIA's heaps either: Windows manages those too.)
+    if windows == WindowsUpload::Astray {
+        return Ok(Upload::Staged);
+    }
     if vendor != NVIDIA {
         return Err(Refusal::OtherVendor);
     }
@@ -417,21 +526,25 @@ fn probe(windows: WindowsUpload, vendor: u32, asked: bool, query: impl FnOnce() 
 /// Why a card has no such memory, and whether that is for want of Resizable BAR.
 struct NoUpload {
     rebar: bool,
+    /// The card may have more memory than its window shows ([`larger_than_window`]).
+    larger: bool,
     why: String,
 }
 
-fn upload(device: &ID3D12Device, vendor: u32, asked: bool) -> Result<Upload, NoUpload> {
+fn upload(device: &ID3D12Device, desc: &DXGI_ADAPTER_DESC1, asked: bool) -> Result<Upload, NoUpload> {
+    let vendor = desc.VendorId;
     let windows = windows_upload(device);
     match probe(windows, vendor, asked, || seen(device)) {
         Ok(method) => Ok(method),
         Err(why) => {
             let rebar = without_rebar(windows_build(), windows, &why);
+            let larger = larger_than_window(vendor, desc.DedicatedVideoMemory as u64, &why);
             let why = diagnostic(windows_build(), REFUSED.load(Relaxed), windows, why);
             if shared() {
                 tracing::warn!("PC renderer: {why} Drawing out of shared system memory, which is very slow (LARP_PC_RENDER_SHARED=1)");
                 Ok(Upload::Shared)
             } else {
-                Err(NoUpload { rebar, why })
+                Err(NoUpload { rebar, larger, why })
             }
         }
     }
@@ -446,12 +559,13 @@ pub(crate) fn check(device: &ID3D12Device, desc: &DXGI_ADAPTER_DESC1, asked: boo
     if expected != actual {
         return Err(format!("Direct3D opened LUID {actual:016x} instead of the selected LUID {expected:016x}"));
     }
-    let upload = upload(device, desc.VendorId, asked);
+    let upload = upload(device, desc, asked);
     let can = Can::of(device, upload.is_ok());
     let lacks = can.lacks();
     if !lacks.is_empty() {
         return Err(match upload {
             // (The rest is for a report of a fault.)
+            Err(no) if no.rebar && no.larger && lacks.len() == 1 => format!("{} [{}]", window_too_small(desc.DedicatedVideoMemory as u64), no.why),
             Err(no) if no.rebar && lacks.len() == 1 => format!("{} [{}]", turn_rebar_on(desc.VendorId), no.why),
             Err(no) => format!("lacks {}. {}", lacks.join(", "), no.why),
             Ok(_) => format!("lacks {}", lacks.join(", ")),
@@ -616,6 +730,29 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn heaps_that_go_astray_are_replaced_by_copies_without_asking_the_driver() {
+        for vendor in [NVIDIA, 0x1002] {
+            assert!(matches!(probe(WindowsUpload::Astray, vendor, true, || panic!("unexpected NVAPI query")), Ok(Upload::Staged)));
+        }
+    }
+
+    #[test]
+    fn the_heaps_can_be_forced_on_and_off() {
+        assert!([None, Some(""), Some("x")].into_iter().all(|v| wanted(v).is_none()));
+        assert!([" 0 ", "off", "OFF"].into_iter().all(|v| wanted(Some(v)) == Some(false)));
+        assert!(["1", " On "].into_iter().all(|v| wanted(Some(v)) == Some(true)));
+    }
+
+    #[test]
+    fn the_note_is_for_one_windows_driver_and_card() {
+        let pc = Pc { build: 29728, driver: 0x0020_0000_0010_0863, vendor: NVIDIA, card: 0x2c58 };
+        assert_eq!(pc.line(), "1 29728 0020000000100863 10de:2c58");
+        for other in [Pc { build: 29800, ..pc }, Pc { driver: pc.driver + 1, ..pc }, Pc { card: 0x2c59, ..pc }] {
+            assert_ne!(pc.line(), other.line());
+        }
+    }
+
+    #[test]
     fn a_refused_query_or_small_aperture_cannot_supply_a_creator() {
         assert_eq!(visible(-104, 12 << 30), Err(Refusal::Status(-104)));
         for bytes in [0, 200 << 20, 256 << 20] {
@@ -631,7 +768,7 @@ pub(crate) mod tests {
         let of = |build, windows, why| diagnostic(build, false, windows, why);
         let why = of(Some(19045), WindowsUpload::Missing, Refusal::Status(-104));
         assert!(why.contains("Windows build 19045 is below build 26080"));
-        assert!(why.contains("NVAPI_NOT_SUPPORTED (-104)") && why.contains("Classic"));
+        assert!(why.contains("NVAPI_NOT_SUPPORTED (-104)") && why.contains("2.0.0-legacy"));
         assert!(!why.contains("Resizable BAR") && !why.contains("Developer Mode"));
         let mode = diagnostic(Some(19045), true, WindowsUpload::Missing, Refusal::Status(-104));
         assert!(mode.contains("Windows build 19045") && mode.contains("Developer Mode") && mode.contains("Resizable BAR"));
@@ -664,10 +801,44 @@ pub(crate) mod tests {
         assert!(!without_rebar(Some(19045), Missing, &Refusal::Status(-104)) && !without_rebar(None, Missing, &Refusal::Status(-104)));
         assert!(!without_rebar(Some(26300), Masked, &Refusal::Status(-104)) && !without_rebar(Some(26300), QueryFailed(-1), &Refusal::Status(-104)));
         let text = turn_rebar_on(NVIDIA);
-        assert!(["BIOS", "Above 4G Decoding", "Resizable BAR: Yes", "RTX 20", "Classic"].iter().all(|part| text.contains(part)));
+        assert!(["BIOS", "Above 4G Decoding", "Resizable BAR: Yes", "RTX 20", "2.0.0-legacy"].iter().all(|part| text.contains(part)));
         // One line: the launcher takes the reason from a line of the log.
         assert!([NVIDIA, 0x1002, 0x8086].iter().all(|&vendor| !turn_rebar_on(vendor).contains(['\n', '\r'])));
         assert!(!turn_rebar_on(0x1002).contains("NVIDIA"));
+    }
+
+    #[test]
+    fn a_card_larger_than_its_window_is_not_sent_to_the_bios() {
+        let no = Refusal::Status(-104);
+        // (An RTX PRO 5000 says 72412 MiB.)
+        let large = 72412 << 20;
+        assert!(larger_than_window(NVIDIA, large, &no) && larger_than_window(NVIDIA, 96 << 30, &no));
+        assert!(!larger_than_window(NVIDIA, 64 << 30, &no) && !larger_than_window(NVIDIA, 8 << 30, &no) && !larger_than_window(NVIDIA, 0, &no));
+        // The driver shows the usual 256 MiB: Resizable BAR is off on a large card too.
+        assert!(!larger_than_window(NVIDIA, large, &Refusal::Small(LITTLE)) && !larger_than_window(NVIDIA, large, &Refusal::NotRequested));
+        assert!(!larger_than_window(0x1002, large, &no));
+        let text = window_too_small(large);
+        assert!(text.contains("70 GiB") && text.contains("64 GiB") && text.contains("Resizable BAR: Yes") && text.contains("2.0.0-legacy"), "{text}");
+        assert!(!text.contains("Turn it on") && !text.contains(['\n', '\r']), "{text}");
+    }
+
+    #[test]
+    fn windows_order_decides_between_dedicated_cards() {
+        let card = |name, vendor, vram, id| adapter(name, vendor, vram, 64 << 30, id);
+        let amd = 0x1002;
+        let cards = [
+            card("NVIDIA GeForce RTX 5080", NVIDIA, 16 << 30, 1),
+            card("NVIDIA GeForce RTX 3090", NVIDIA, 24 << 30, 2),
+            card("AMD Radeon(TM) Graphics", amd, 485 << 20, 3),
+        ];
+        assert_eq!(order(&cards, None, None).unwrap(), [0, 1, 2]);
+        let turned = [cards[1], cards[0], cards[2]];
+        assert_eq!(order(&turned, None, None).unwrap(), [0, 1, 2]);
+        // An integrated one still comes last, also where Windows has it first and it was given much memory.
+        let large = card("AMD Radeon(TM) 780M", amd, 16 << 30, 4);
+        assert_eq!(order(&[large, cards[2], cards[0], cards[1]], None, None).unwrap(), [2, 3, 0, 1]);
+        // The number chosen in the menu goes before all of it.
+        assert_eq!(order(&cards, Some(2), None).unwrap(), [1, 0, 2]);
     }
 
     #[test]

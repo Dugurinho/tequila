@@ -135,11 +135,26 @@ struct Slot {
 }
 
 static TRANSLATOR: OnceLock<fn(&str) -> Option<&'static str>> = OnceLock::new();
+static PHOTO_MODE_QUERY: OnceLock<fn() -> bool> = OnceLock::new();
 
 /// Registers an optional runtime localization callback for shared overlay panels.
 #[allow(dead_code)]
 pub fn set_translator(f: fn(&str) -> Option<&'static str>) {
     let _ = TRANSLATOR.set(f);
+}
+
+/// Registers the title's Photo Mode query so passive overlays stay hidden while framing photos.
+pub fn set_photo_mode_query(f: fn() -> bool) {
+    let _ = PHOTO_MODE_QUERY.set(f);
+}
+
+fn hide_overlay_in_photo_mode() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| !std::env::var("LARP_PHOTO_MODE_HIDE_OVERLAY").is_ok_and(|v| v.trim() == "0"))
+}
+
+fn photo_mode_hides_overlay(menu_open: bool, photo_mode: bool, hide_enabled: bool) -> bool {
+    hide_enabled && photo_mode && !menu_open
 }
 
 /// Looks up a UI translation key, falling back to `fallback` when unset or missing.
@@ -313,6 +328,18 @@ static PANEL_OPACITY: AtomicU32 = AtomicU32::new(80);
 /// Set the F9 background opacity on its next drawing, within 20% to 100%.
 pub fn ask_panel_opacity(percent: u32) {
     PANEL_OPACITY.store(percent.clamp(20, 100), Ordering::Relaxed);
+}
+
+pub use minibar::corner_named;
+
+/// Move the F9 panels to a corner from the next picture on: 0 top left (the default), 1 top right, 2 bottom left, 3 bottom right.
+pub fn ask_panel_corner(corner: u32) {
+    minibar::ask_corner(corner);
+}
+
+/// Whether the F9 panels are at the right, and at the bottom.
+pub fn panel_corner() -> [bool; 2] {
+    minibar::corner()
 }
 
 /// Visual style / layout theme for the F10 in-game settings menu.
@@ -1720,6 +1747,10 @@ mod copy {
         let mut room = Room { reserve_alert: !menu && shown(Place::Alert), ..Room::default() };
         let mut buffers = Vec::new();
         LAID.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        let in_photo_mode = super::PHOTO_MODE_QUERY.get().is_some_and(|f| f());
+        if super::photo_mode_hides_overlay(menu, in_photo_mode, super::hide_overlay_in_photo_mode()) {
+            return None;
+        }
         // All visible panels share one snapshot, even during a live adjustment.
         let hdr_white = crate::hdr::hdr_active().then(crate::hdr::paper_white);
         // In `PLACES`' order: the advisor's panel after those it avoids.

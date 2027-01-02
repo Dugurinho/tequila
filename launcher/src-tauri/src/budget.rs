@@ -26,12 +26,15 @@ const VRAM_MODEL: &str = r#"{
   "kept_divisor": 24, "kept_min": 128, "kept_max": 512, "kept_percent": 85
 }"#;
 
-pub(crate) fn estimate(hw: &Hardware, config: &Config, values: &Values) -> i64 {
+/// `in_file`: the Resolution chosen in the game's menu (`settings::chosen_resolution`), which `values` leaves out.
+pub(crate) fn estimate(hw: &Hardware, config: &Config, values: &Values, in_file: Option<&str>) -> i64 {
     let opt = &config.launch;
-    let output = crate::hardware::output_size(opt, hw.display_width.zip(hw.display_height));
+    let display = crate::hardware::launch_display(opt, hw.display_width.zip(hw.display_height), &hw.monitors);
+    let output = crate::hardware::output_size(opt, display, in_file);
     let mut s = Settings::from_choices(&opt.console, &output, |key| {
         values.get(key).cloned().unwrap_or_else(|| "default".into())
     });
+    s.native_renderer = opt.engine == "native";
     s.dlss_int8.clone_from(&opt.dlss_int8);
     s.stream_budget = opt.stream_budget.unwrap_or_default();
     s.card_budget = opt.card_budget.unwrap_or_default();
@@ -107,6 +110,7 @@ fn model() -> &'static Model {
 
 #[derive(Clone, Debug, Default)]
 struct Settings {
+    native_renderer: bool,
     console: String,
     resolution: String,
     dlss_int8: String,
@@ -224,10 +228,11 @@ impl Model {
         let x = s.console == "series-x";
         let enabled = s.upscaler != "off";
         let dlss = nvidia && matches!(s.upscaler.as_str(), "default" | "dlss");
-        // Match dlss::native_allowed and the launcher's allowsNative without
+        let own_aa = s.native_renderer && (matches!(s.upscaler.as_str(), "fsr" | "anr") || (amd && s.upscaler == "default"));
+        // Match the renderer and the launcher's allowsNative without
         // changing the saved settings used to identify observations.
         let native_allowed = s.console != "series-s"
-            || (dlss
+            || ((dlss || own_aa)
                 && matches!(
                     s.resolution.as_str(),
                     "1280x720"
@@ -244,7 +249,8 @@ impl Model {
             } else {
                 &s.upscaler_mode
             };
-            self.scales.get(mode).copied()
+            // (A render scale of the launcher's slider is a number.)
+            self.scales.get(mode).copied().or_else(|| crate::settings::custom_scale(mode).map(|scale| [scale, 1.0]))
         } else {
             s.scaling_mode.split_once('/').and_then(|(a, b)| {
                 let a = a.parse::<f64>().ok()?;
@@ -317,12 +323,14 @@ impl Model {
         }
         // An imported DLSS preference resolves to Auto (FSR) at most 2x.
         let imported_dlss = !nvidia && s.frame_generator == "dlss";
-        let alternate = imported_dlss || matches!(s.frame_generator.as_str(), "fsr" | "xess");
+        let alternate = imported_dlss || matches!(s.frame_generator.as_str(), "fsr" | "xess" | "anr");
         if enabled
-            && let Some(i) = ["2x", "3x", "4x"]
+            && let Some(i) = ["2x", "3x", "4x", "5x", "6x"]
                 .iter()
                 .position(|&mode| mode == s.frame_generation)
         {
+            // (Nothing is measured beyond 4x, which ANR has, and DLSS on an RTX 50: it counts as 4x.)
+            let i = i.min(2);
             c.fg = self.fg[if imported_dlss { 0 } else { i }]
                 + extra
                 + if alternate {
@@ -399,7 +407,29 @@ mod tests {
     }
 
     #[test]
-    fn series_s_native_uses_quality_unless_dlaa_is_available() {
+    fn series_s_fsr_native_aa_costs_full_resolution_in_native() {
+        for (upscaler, nvidia) in [("default", false), ("fsr", false), ("fsr", true), ("anr", false)] {
+            let mut s = Settings {
+                native_renderer: true,
+                console: "series-s".into(),
+                resolution: "2560x1440".into(),
+                upscaler: upscaler.into(),
+                upscaler_mode: "native".into(),
+                ..Settings::default()
+            };
+            let cost = |s: &Settings| model().costs(s, 8192, adapter(nvidia)).internal;
+            let full = cost(&s);
+            s.upscaler_mode = "quality".into();
+            assert!(full > cost(&s));
+            s.resolution = "3840x2160".into();
+            let quality = cost(&s);
+            s.upscaler_mode = "native".into();
+            assert_eq!(quality, cost(&s));
+        }
+    }
+
+    #[test]
+    fn series_s_native_uses_quality_unless_dlaa_is_available_in_classic() {
         for (console, upscaler, resolution, nvidia, native) in [
             ("series-s", "fsr", "1920x1080", false, false),
             ("series-s", "fsr", "1920x1080", true, false),

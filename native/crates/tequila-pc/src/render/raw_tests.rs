@@ -463,29 +463,73 @@ fn small_things_keep_the_engines_own() {
 fn a_layer_is_written_where_it_has_samples() {
     let Some(gpu) = Gpu::get() else { return };
     make_passes(&gpu.device).unwrap();
-    let size = [4, 1];
+    let size = [5, 1];
     let texel = |v: [u16; 3]| [v[0], v[1], v[2], 0].map(u16::to_le_bytes).concat();
-    // One, one that is nobody's, one that is no number, and one again.
-    let colours = [[0x3c00; 3], [0x3c00; 3], [0x7e00, 0x3c00, 0x3c00], [0x3c00; 3]].map(texel);
+    // One, one that is nobody's, one that is no number, one again, and one filled from history.
+    let colours = [[0x3c00; 3], [0x3c00; 3], [0x7e00, 0x3c00, 0x3c00], [0x3c00; 3], [0x3c00; 3]].map(texel);
     let samples = tex(&gpu, size, DXGI_FORMAT_R16G16B16A16_FLOAT, &colours.each_ref().map(|c| &c[..]));
-    let owners = [RAY, NONE, RAY, 0].map(u32::to_le_bytes);
+    let owners = [RAY, NONE, RAY, 0, FILLED].map(u32::to_le_bytes);
     let owners = tex(&gpu, size, WORDS, &owners.each_ref().map(|c| &c[..]));
     let nothing = buffer(&gpu, &[0; 16]);
-    for (groups, writes) in [(None, true), (Some([1, 1, 1]), true), (Some([1, 0, 1]), false)] {
-        let outputs = [0, 1].map(|_| all_of(&gpu, size, WORDS, &UNTOUCHED.to_le_bytes()));
-        let counted = groups.map(|g| counts(&gpu, g));
-        let [a, b] = [0, 1].map(|i: usize| (&outputs[i], WORDS));
-        let reads = [(&samples, DXGI_FORMAT_R16G16B16A16_FLOAT), (&owners, WORDS)];
-        gpu.run(|list| layer(&gpu.device, list, reads, [a, b], size, counted.as_ref().map(va), va(&nothing)).unwrap());
-        for t in &outputs {
-            let got = words(&gpu, t, size);
-            if writes {
-                assert_eq!((got[0], got[1], got[2] & 0x7ff_ffff, got[3]), (ONE, UNTOUCHED, 0, ONE));
-            } else {
-                assert_eq!(got, [UNTOUCHED; 4]);
+    for water in [false, true] {
+        for (groups, writes) in [(None, true), (Some([1, 1, 1]), true), (Some([1, 0, 1]), false)] {
+            let outputs = [0, 1].map(|_| all_of(&gpu, size, WORDS, &UNTOUCHED.to_le_bytes()));
+            let counted = groups.map(|g| counts(&gpu, g));
+            let [a, b] = [0, 1].map(|i: usize| (&outputs[i], WORDS));
+            let reads = [(&samples, DXGI_FORMAT_R16G16B16A16_FLOAT), (&owners, WORDS)];
+            gpu.run(|list| layer(&gpu.device, list, reads, [a, b], size, counted.as_ref().map(va), va(&nothing), water.then_some(0)).unwrap());
+            for t in &outputs {
+                let got = words(&gpu, t, size);
+                if writes {
+                    let filled = if water { UNTOUCHED } else { ONE };
+                    assert_eq!((got[0], got[1], got[2] & 0x7ff_ffff, got[3], got[4]), (ONE, UNTOUCHED, 0, ONE, filled), "water={water}");
+                } else {
+                    assert_eq!(got, [UNTOUCHED; 5]);
+                }
             }
         }
     }
+    assert!(gpu.complaints().is_empty(), "{:?}", gpu.complaints());
+}
+
+#[test]
+fn a_lone_bright_ray_on_water_does_not_flash() {
+    let Some(gpu) = Gpu::get() else { return };
+    make_passes(&gpu.device).unwrap();
+    let size = [32, 32];
+    let texel = |v: u16| [v, v, v, 0].map(u16::to_le_bytes).concat();
+    let nothing = buffer(&gpu, &[0; 16]);
+    let light = |word: u32| (word & 511) as f32 * 2f32.powi((word >> 27) as i32 - 24);
+    let owners: Vec<_> = (0..1024).map(|i| if i % 32 == 0 { NONE } else { RAY }.to_le_bytes()).collect();
+    let owners = tex(&gpu, size, WORDS, &owners.iter().map(|c| &c[..]).collect::<Vec<_>>());
+    // Quarters, and where `lit` says so 4096.
+    let run = |lit: &dyn Fn(usize, usize) -> bool, smooth, cap| {
+        let colours: Vec<_> = (0..1024).map(|i| texel(if lit(i % 32, i / 32) { 0x6c00 } else { 0x3400 })).collect();
+        let samples = tex(&gpu, size, DXGI_FORMAT_R16G16B16A16_FLOAT, &colours.iter().map(|c| &c[..]).collect::<Vec<_>>());
+        let outputs = [0, 1].map(|_| all_of(&gpu, size, WORDS, &UNTOUCHED.to_le_bytes()));
+        let [a, b] = [0, 1].map(|i: usize| (&outputs[i], WORDS));
+        let reads = [(&samples, DXGI_FORMAT_R16G16B16A16_FLOAT), (&owners, WORDS)];
+        let evens = Tries { smooth, cap, ..Tries::USUAL }.evens();
+        gpu.run(|list| layer(&gpu.device, list, reads, [a, b], size, None, va(&nothing), Some(evens)).unwrap());
+        let got = words(&gpu, &outputs[0], size);
+        assert!((0..32).all(|y| got[32 * y] == UNTOUCHED), "where nothing is mirrored nothing is written");
+        [got[16 * 32 + 16], got[16 * 32 + 17], got[2 * 32 + 28]].map(light)
+    };
+    let lone = |x, y| (x, y) == (16, 16);
+    assert_eq!(run(&lone, 0, 0), [4096.0, 0.25, 0.25]);
+    let [centre, beside, far] = run(&lone, 0, 3);
+    assert!(centre > 1.0 && centre < 3.0 && beside == 0.25 && far == 0.25, "{centre} {beside} {far}");
+    let [centre, beside, far] = run(&lone, 2, 3);
+    assert!(centre < 0.7 && beside < 0.6 && far == 0.25, "{centre} {beside} {far}");
+    // A lamp that is mirrored whole stays as bright as it is, and one that every second ray finds is still far brighter than the water.
+    assert_eq!(run(&|x, _| x > 8, 0, 3)[0], 4096.0);
+    assert!(run(&|x, y| (x + y) % 2 == 0, 2, 3)[0] > 64.0);
+    assert_eq!(Tries::read("guides=0 motion=1 smooth=3 cap=4"), Tries { guides: false, motion: true, smooth: 3, cap: 4, ..Tries::USUAL });
+    assert_eq!(Tries::read(""), Tries::USUAL);
+    // The menu's: off is off whatever the others say, and "medium", "200%" and "normal" are what was tried longest.
+    assert_eq!(Tries::chosen([0, 4, 4]), Tries::USUAL);
+    assert_eq!(Tries::chosen([2, 4, 2]), Tries::read("cap=2 keep=3 even=4 waves=4 gain=4"));
+    assert!((1..4).all(|steady| (0..5).all(|sharp| Tries::chosen([steady, 0, sharp]).glows())));
     assert!(gpu.complaints().is_empty(), "{:?}", gpu.complaints());
 }
 

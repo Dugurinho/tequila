@@ -52,7 +52,7 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 
 use larp_shader::emit::sites::{RTAS_VIEWS, SLOT_RT_COUNTS, SLOT_RTAS, USER_RTAS, is_rtas_slot};
 use larp_shader::emit::{
@@ -471,6 +471,60 @@ fn face_rig_supported(amd: bool, wine: bool, wave: u32, null: u32, heap_view: u3
     amd && wine && wave == 64 && null == 999_999 && heap_view == 606_783
 }
 
+// NeonHeron's native float16_t replacement for `f8425d3c03df62a0` (64x64 FP16
+// matrix multiply, 5 dispatches/frame). Its three views are read and written as
+// unsigned halves, matching the translation's half places (`crate::halves`).
+const HALF_PRODUCT: ReplacementKey = (ReplacementHash(0xf842_5d3c_03df_62a0), "compute");
+const HALF_PRODUCT_VIEWS: usize = 3;
+
+/// Whether the host device runs 16-bit shader operations natively
+/// (`Native16BitShaderOpsSupported`), recorded at device creation.
+static NATIVE_HALVES: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn set_native_halves(on: bool) {
+    NATIVE_HALVES.store(on, Relaxed);
+}
+
+static HALF_PRODUCT_PROGRAM: OnceLock<(&'static [u8], &'static str)> = OnceLock::new();
+
+/// Registers the built-in native 16-bit DXIL and `.cbvs` declaration for
+/// [`HALF_PRODUCT`] (`apps/larp/src/half_product.rs`). Call before [`open`].
+pub fn set_half_product(dxil: &'static [u8], cbvs: &'static str) {
+    let _ = HALF_PRODUCT_PROGRAM.set((dxil, cbvs));
+}
+
+/// Whether [`HALF_PRODUCT`] is active: requires native 16-bit shader ops,
+/// the portable 1,000,000-slot view heap (whose null slot is hardcoded),
+/// and `LARP_MAX_HALF_PRODUCT` not set to `0`/`off`/`false`.
+fn half_product_on(native: bool, null: u32) -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    native
+        && null == 999_999
+        && *ON.get_or_init(|| {
+            !std::env::var_os("LARP_MAX_HALF_PRODUCT").is_some_and(|v| {
+                v == "0" || v.eq_ignore_ascii_case("off") || v.eq_ignore_ascii_case("false")
+            })
+        })
+}
+
+/// Parses and validates the built-in [`HALF_PRODUCT_PROGRAM`] once.
+fn half_product_form() -> Option<File> {
+    let &(bytes, cbvs) = HALF_PRODUCT_PROGRAM.get()?;
+    let path = Path::new("f8425d3c03df62a0.compute.dxil");
+    let parsed = load_bytes(path, bytes.to_vec(), true).and_then(|(_, mut file)| {
+        file.cbvs = cbvs_of(cbvs)?;
+        file.validate_sidecars(true)?;
+        Ok(file)
+    });
+    match parsed {
+        Ok(file) => Some(file),
+        Err(why) => {
+            tracing::warn!(%why, "shader replacements: the native 16-bit matrix product is not usable");
+            None
+        }
+    }
+}
+
 // Tequila 0.4.0 multi-GPU safety (audits/audit-gpu-vram-shaders.md). The Wave 7
 // compute replacement was written and measured for NVIDIA only. Its translation
 // is the portable path everywhere else.
@@ -763,6 +817,8 @@ struct Replacements {
     shadow_od: OnceLock<Option<File>>,
     // Sorted unique hashes disabled via `LARP_SHADER_REPLACE_SKIP`.
     skipped: Vec<u64>,
+    // Built-in native 16-bit replacement for `f8425d3c03df62a0`, once qualified.
+    half_product: OnceLock<Option<File>>,
 }
 
 /// The usable files of the folder, or why the folder was not read.
@@ -821,7 +877,12 @@ pub fn open() -> Result<(), String> {
     FOLDER.get_or_init(|| {
         if kill_switch(std::env::var_os("LARP_SHADER_REPLACE").as_deref(), Path::is_dir) {
             tracing::info!("LARP_SHADER_REPLACE=0: shader replacements are off, every program uses its translation");
-            return Ok(Replacements { files: HashMap::new(), shadow_od: OnceLock::new(), skipped: Vec::new() });
+            return Ok(Replacements {
+                files: HashMap::new(),
+                shadow_od: OnceLock::new(),
+                skipped: Vec::new(),
+                half_product: OnceLock::new(),
+            });
         }
         let mut skipped = parse_skip_list(std::env::var_os("LARP_SHADER_REPLACE_SKIP").as_deref());
         if crate::rrraw::state::requested() {
@@ -838,6 +899,13 @@ pub fn open() -> Result<(), String> {
             tracing::info!("LARP_STEADY_SHADOW_EDGES=0: the edge of the sun's shadow is sampled once a frame, as the title does");
             skipped.extend(STEADY_SHADOW_EDGES);
             skipped.sort_unstable();
+        }
+        let off = larp_shader::emit::switched_off();
+        if !off.is_empty() {
+            tracing::info!(programs = off.len(), "LARP_WATER_CELLS=0, LARP_TOWER_WINDOWS=0 or LARP_RAIN_WIDTH=0: these programs run as the title has them");
+            skipped.extend(off);
+            skipped.sort_unstable();
+            skipped.dedup();
         }
         let dir = folder()?;
         read_with_skip(&dir, bundled_dir(&dir), skipped)
@@ -883,13 +951,26 @@ impl Replacements {
         if self.skipped.binary_search(&key.0.0).is_ok() {
             return None;
         }
-        let base = self.files.get(&key)?;
+        let Some(base) = self.files.get(&key) else {
+            if key == HALF_PRODUCT
+                && larp_shader::emit::promote_bindings_enabled()
+                && half_product_on(NATIVE_HALVES.load(Relaxed), larp_shader::emit::view_heap_limit())
+            {
+                return self.half_product.get_or_init(half_product_form).as_ref();
+            }
+            return None;
+        };
         // Written with inline ray queries, which this card refuses (`crate::rt::tell_translator`):
         // the translation without them is used.
         if (base.heap || !base.views.is_empty()) && larp_shader::emit::ray_query_stub() {
             return None;
         }
         if base.uses_promoted_bindings() && !larp_shader::emit::promote_bindings_enabled() {
+            return None;
+        }
+        if key == HALF_PRODUCT
+            && !half_product_on(NATIVE_HALVES.load(Relaxed), larp_shader::emit::view_heap_limit())
+        {
             return None;
         }
         let (nvidia, max_wave) = host();
@@ -936,8 +1017,13 @@ impl Replacements {
         let mut hash = blake3::Hasher::new();
         // A replacement for another adapter must not change even the file
         // count. A missing required sidecar still needs its refusal marker.
-        let mut selected = Vec::with_capacity(self.files.len());
-        for &key in self.files.keys() {
+        let mut selected = Vec::with_capacity(self.files.len() + usize::from(!self.files.contains_key(&HALF_PRODUCT)));
+        for key in self
+            .files
+            .keys()
+            .copied()
+            .chain((!self.files.contains_key(&HALF_PRODUCT)).then_some(HALF_PRODUCT))
+        {
             let file = self.active(key, use_od);
             let guarded = self.needs_sidecar(key, use_od);
             if file.is_some() || guarded {
@@ -1283,8 +1369,40 @@ fn read_with_skip(dir: &Path, bundled: bool, mut skipped: Vec<u64>) -> Result<Re
     // pipelines once DLSS Ray Reconstruction has upscaled a frame: without it nothing of them
     // runs and no pipeline, root signature or warm-manifest digest changes.
     let mode = crate::raw_shadows::mode();
+    if bundled && crate::leaf_shadows::asked() {
+        let stand = with_leaves(&mut files);
+        tracing::info!("the sun's shadows of leaves are the PS5 Pro's in {stand} programs (LARP_PRO_LEAF_SHADOWS)");
+    }
     let _ = RAW.set(raw_versions(dir, bundled, &files, |group| mode.covers(group)));
-    Ok(Replacements { files, shadow_od: OnceLock::new(), skipped })
+    Ok(Replacements { files, shadow_od: OnceLock::new(), skipped, half_product: OnceLock::new() })
+}
+
+/// Puts the programs of [`crate::leaf_shadows`] in the place of the folder's, with all that is declared beside those. One that the folder has not, or
+/// that binds anything else there, is left. How many there are.
+fn with_leaves(files: &mut HashMap<ReplacementKey, File>) -> usize {
+    let mut stand = 0;
+    for (hash, code) in crate::leaf_shadows::LEAVES {
+        let Some(file) = files.get_mut(&(ReplacementHash(hash), "compute")) else { continue };
+        match load_bytes(&file.path, code.to_vec(), true) {
+            Ok((_, new)) if same_bindings(&new.bindings, &file.bindings) => {
+                file.bytes = new.bytes;
+                file.digest_set = false;
+                stand += 1;
+            }
+            Ok(_) => tracing::warn!(file = %file.path.display(), "it binds other things than its version for leaves, and stays"),
+            Err(why) => tracing::warn!("the version of {hash:016x} for leaves: {why}"),
+        }
+    }
+    stand
+}
+
+fn same_bindings(a: &[Binding], b: &[Binding]) -> bool {
+    let list = |of: &[Binding]| {
+        let mut all: Vec<_> = of.iter().map(|b| (b.kind, b.space, b.lower, b.upper, b.resource_kind)).collect();
+        all.sort_unstable();
+        all
+    };
+    list(a) == list(b)
 }
 
 /// A raw version of a shadow program (`crate::raw_shadows`) and whether a replacement in the
@@ -1998,6 +2116,18 @@ fn with_views(host: &HostShader, views: &[View]) -> Result<HostShader, String> {
 /// declares added to the interface. The file's path when it did.
 pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static Path> {
     let file = file(hash, stage)?;
+    let half_product = stage == HALF_PRODUCT.1 && ReplacementHash::parse(hash) == Some(HALF_PRODUCT.0);
+    if half_product && host.half_views.len() != HALF_PRODUCT_VIEWS {
+        REFUSED.fetch_add(1, Relaxed);
+        tracing::warn!(
+            hash,
+            stage,
+            places = ?host.half_views,
+            "shader replacement refused: the translation does not read its three views as unsigned halves; the \
+             translation is used"
+        );
+        return None;
+    }
     let mut with = match with_views(host, &file.views) {
         Ok(with) => with,
         Err(why) => {
@@ -2118,9 +2248,12 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static 
     *host = with;
     host.dxil = file.bytes.clone();
     // The replacement's own code says how it reads its views: no place is
-    // shown an unsigned twin for it (`crate::halves`).
-    host.half_views.clear();
-    host.half_accesses = 0;
+    // shown an unsigned twin for it (`crate::halves`), except for one that
+    // moves unsigned halves as the translation does.
+    if !half_product {
+        host.half_views.clear();
+        host.half_accesses = 0;
+    }
     // And it takes every entry of its tables as a view's slot alone: none
     // is named by its bytes' place for it
     // (`larp_shader::emit::BYTES_IN_HEAP`).
@@ -2342,6 +2475,34 @@ mod tests {
     use std::sync::OnceLock;
 
     #[test]
+    fn leaves_take_the_place_of_those_that_bind_the_same() {
+        let leaves = crate::leaf_shadows::LEAVES;
+        let read = |hash: u64, code: &[u8]| super::load_bytes(&std::path::PathBuf::from(format!("{hash:016x}.compute.dxil")), code.to_vec(), true).unwrap();
+        // The folder as the build makes it, where it is there: every one stands, and what is declared beside them stays.
+        let built = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/shader-replace");
+        if built.join("1250dc0656b3c091.compute.dxil").is_file() {
+            let mut files = super::read(&built, true).unwrap().files;
+            let before: std::collections::HashMap<_, _> = files.iter().map(|(k, f)| (*k, (f.bytes.clone(), f.views.len(), f.interface.is_some()))).collect();
+            assert_eq!(super::with_leaves(&mut files), leaves.len());
+            for (key, file) in &files {
+                let (bytes, views, interface) = &before[key];
+                let leaf = leaves.iter().find(|l| key.1 == "compute" && l.0 == key.0.0);
+                assert_eq!(file.bytes, leaf.map_or(&bytes[..], |l| l.1));
+                assert_eq!((file.views.len(), file.interface.is_some()), (*views, *interface));
+                assert!(leaf.is_none() || *bytes != file.bytes);
+            }
+        }
+        // Another program under one of the names, which binds other things, stays; and none is added.
+        let (hash, other) = (leaves[0].0, leaves[1].1);
+        let (_, mut file) = read(hash, other);
+        file.bindings.pop();
+        let mut files = std::collections::HashMap::from([((ReplacementHash(hash), "compute"), file)]);
+        assert_eq!(super::with_leaves(&mut files), 0);
+        assert_eq!(files.len(), 1);
+        assert_eq!(files.values().next().unwrap().bytes, other);
+    }
+
+    #[test]
     fn wave7_compute_is_nvidia_only() {
         use super::{WAVE7_NVIDIA, host_allows};
         assert!(host_allows(WAVE7_NVIDIA, true, 32));
@@ -2529,7 +2690,12 @@ mod tests {
         for hash in WAVE32_ONLY.into_iter().chain([other]) {
             files.insert((ReplacementHash(hash), "compute"), file());
         }
-        let folder = Replacements { files, shadow_od: OnceLock::new(), skipped: Vec::new() };
+        let folder = Replacements {
+            files,
+            shadow_od: OnceLock::new(),
+            skipped: Vec::new(),
+            half_product: OnceLock::new(),
+        };
         let seen = |hash| folder.active((ReplacementHash(hash), "compute"), false).is_some();
 
         let _restore = Restore(TEST_HOST.replace(Some((true, 32))));
@@ -2589,7 +2755,12 @@ mod tests {
 
     #[test]
     fn empty_replacements_have_the_identity_rt_opt_reads_as_off() {
-        let folder = Replacements { files: std::collections::HashMap::new(), shadow_od: OnceLock::new(), skipped: Vec::new() };
+        let folder = Replacements {
+            files: std::collections::HashMap::new(),
+            shadow_od: OnceLock::new(),
+            skipped: Vec::new(),
+            half_product: OnceLock::new(),
+        };
         assert_eq!(folder.identity(false), *blake3::hash(&0u64.to_le_bytes()).as_bytes());
         assert_eq!(folder.identity(true), *blake3::hash(&0u64.to_le_bytes()).as_bytes());
     }
@@ -2615,6 +2786,23 @@ mod tests {
         for (value, off) in [(None, false), (Some("1"), false), (Some(""), false), (Some("0"), true), (Some("OFF"), true)] {
             assert_eq!(title_shadow_edges(value.map(OsStr::new)), off, "{value:?}");
         }
+    }
+
+    // With `LARP_WATER_CELLS=0` every program of ours that fills the water's volumes stays out.
+    #[test]
+    fn the_water_switch_names_the_sources() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../shaders/replace");
+        let off = larp_shader::emit::without_rules(true, false);
+        let mut found = 0;
+        for path in std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().path()).filter(|p| p.extension().is_some_and(|e| e == "hlsl")) {
+            if std::fs::read_to_string(&path).is_ok_and(|text| text.contains("#include \"water_transmission.hlsli\"")) {
+                let name = path.file_name().unwrap().to_str().unwrap().to_owned();
+                let hash = u64::from_str_radix(name.strip_suffix(".compute.hlsl").unwrap(), 16).unwrap();
+                assert!(off.contains(&hash), "{name}");
+                found += 1;
+            }
+        }
+        assert_eq!(found, 2);
     }
 
     #[test]
@@ -2671,10 +2859,11 @@ mod tests {
             .into(),
             shadow_od: OnceLock::new(),
             skipped: Vec::new(),
+            half_product: OnceLock::new(),
         };
         let mut skipped = vec![skipped_a.0, skipped_b.0, SHADOW.0.0];
         skipped.sort_unstable();
-        let with_skip = Replacements { files, shadow_od: OnceLock::new(), skipped };
+        let with_skip = Replacements { files, shadow_od: OnceLock::new(), skipped, half_product: OnceLock::new() };
         assert!(with_skip.active((skipped_a, "compute"), false).is_none());
         assert!(with_skip.active((skipped_b, "pixel"), false).is_none());
         assert!(with_skip.active(SHADOW, true).is_none());
@@ -2685,9 +2874,88 @@ mod tests {
             files: [((kept, "compute"), test_file(3))].into(),
             shadow_od: OnceLock::new(),
             skipped: Vec::new(),
+            half_product: OnceLock::new(),
         };
         assert_eq!(with_skip.identity(false), only_kept.identity(false));
         assert_eq!(with_skip.identity(true), only_kept.identity(true));
+    }
+
+    #[test]
+    fn half_product_needs_native_halves_and_the_portable_heap() {
+        for (native, null) in [(false, 999_999), (true, 0), (true, 1), (true, 999_998), (true, 2_097_151)] {
+            assert!(!super::half_product_on(native, null));
+        }
+    }
+
+    #[test]
+    fn half_product_selection_and_identity_follow_native_halves_and_switch() {
+        const CHILD: &str = "LARP_TEST_HALF_PRODUCT";
+        // (native_halves, null_slot, switch_value, expected_active)
+        let cases = [
+            (true, 999_999, None, true),
+            (true, 999_999, Some("0"), false),
+            (false, 999_999, None, false),
+            (true, 2_097_151, None, false),
+        ];
+        let Ok(case) = std::env::var(CHILD) else {
+            for (n, case) in cases.iter().enumerate() {
+                let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+                child.args(["--exact", std::thread::current().name().unwrap(), "--nocapture"]);
+                child
+                    .env(CHILD, n.to_string())
+                    .env_remove("LARP_MAX_HALF_PRODUCT")
+                    .env_remove("LARP_PROMOTE_BINDINGS");
+                if let Some(value) = case.2 {
+                    child.env("LARP_MAX_HALF_PRODUCT", value);
+                }
+                let output = child.output().unwrap();
+                let stdout = String::from_utf8_lossy(&output.stdout);
+                assert!(
+                    output.status.success() && stdout.contains("1 passed;"),
+                    "{case:?}: {stdout}{}",
+                    String::from_utf8_lossy(&output.stderr)
+                );
+            }
+            return;
+        };
+        let (native, null, _, expected) = cases[case.parse::<usize>().unwrap()];
+        super::set_native_halves(native);
+        crate::descriptor::translate_as_host(null);
+        let other = (ReplacementHash(42), "compute");
+        let empty = || Replacements {
+            files: [(other, test_file(4))].into(),
+            shadow_od: OnceLock::new(),
+            skipped: Vec::new(),
+            half_product: OnceLock::new(),
+        };
+        let baseline = empty().identity(false);
+        let with_override = Replacements {
+            files: [(other, test_file(4)), (super::HALF_PRODUCT, test_file(9))].into(),
+            shadow_od: OnceLock::new(),
+            skipped: Vec::new(),
+            half_product: OnceLock::new(),
+        };
+        assert_eq!(with_override.active(super::HALF_PRODUCT, false).is_some(), expected);
+        assert_eq!(with_override.identity(false) != baseline, expected);
+
+        let dxil_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/half-product/f8425d3c03df62a0.compute.dxil");
+        if dxil_path.is_file() {
+            let bytes: &'static [u8] = std::fs::read(&dxil_path).unwrap().leak();
+            let cbvs = include_str!("../../../shaders/half_product/f8425d3c03df62a0.compute.cbvs");
+            super::set_half_product(bytes, cbvs);
+            let builtin = empty();
+            assert_eq!(builtin.active(super::HALF_PRODUCT, false).is_some(), expected);
+            assert_eq!(builtin.identity(false) != baseline, expected);
+            if expected {
+                let file = builtin.active(super::HALF_PRODUCT, false).unwrap();
+                assert_eq!(file.cbvs, [(128, 0, 3)]);
+                larp_shader::emit::with_promote_cbvs_disabled(|| {
+                    assert!(builtin.active(super::HALF_PRODUCT, false).is_none());
+                    assert_eq!(builtin.identity(false), baseline);
+                });
+            }
+        }
     }
 
     #[test]
@@ -3124,6 +3392,7 @@ mod tests {
             files: [(SHADOW, file(base)), (pixel, file(3)), (other, file(4))].into(),
             shadow_od: od.map_or_else(OnceLock::new, |byte| OnceLock::from(Some(file(byte)))),
             skipped: Vec::new(),
+            half_product: OnceLock::new(),
         };
         let mut portable = folder(1, None);
         let without_face = portable.identity(false);
@@ -3367,6 +3636,7 @@ mod tests {
             files: std::collections::HashMap::from([(promoted_key, promoted_file), (plain_key, plain_file)]),
             shadow_od: OnceLock::new(),
             skipped: Vec::new(),
+            half_product: OnceLock::new(),
         };
         // With promotions disabled on this thread, the promoted replacement is cleanly
         // bypassed (`None`, zero refusals) while non-promoted replacements stay active.

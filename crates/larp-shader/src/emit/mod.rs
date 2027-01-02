@@ -107,7 +107,7 @@ mod partial_wave_tests;
 #[cfg(test)]
 mod buffer_tests;
 pub(crate) mod by_hash;
-pub use by_hash::{classifier_uint, code_key, rules_for};
+pub use by_hash::{classifier_uint, code_key, ruled, rules_for, switched_off, without_rules};
 pub use by_hash::{RR_RAW, RrRaw, rr_raw};
 pub use by_hash::{
     RT_OPAQUE_SPATIAL_FILTER, RT_OPAQUE_SPATIAL_FILTER_STD, RT_OPAQUE_TEMPORAL_RESOLVE, latch_rr_shader_gate,
@@ -155,7 +155,7 @@ pub use lower::{bvh_fences_enabled, coherent_views_enabled, heap_first_lane_enab
 pub use lower::{host_is_rdna2, set_host_rdna2};
 pub use lower::{ray_query_stub, set_ray_query_stub};
 // Adapted from VODKA v0.8.0 / larp-more-better v0.7.0, GPL-3.0-or-later (RDNA#164).
-pub use lower::{host_on_wine, set_host_wine};
+pub use lower::{host_on_wine, set_host_wine, set_lane_picks_checked};
 pub use bitcode::join_edges_enabled;
 pub use rect::rect_list_gs;
 pub use shader::{
@@ -165,8 +165,8 @@ pub use shader::{
     SLOT_STRIDES, SLOT_STRIDES_COUNT, SLOT_STRIDE_CBV, SLOT_TABLES, TABLE_SLOT_MASK,
     USER_DATA_SPACE, USER_GROUP_BASE, USER_MEMORY_BASE, USER_PROMOTED_SRV_SHIFTS,
     USER_QUAD_MASK, USER_ZERO, USER_VIEW_ADDRESS, USER_VIEW_BIAS, VIEW_INTEGER, VIEW_SIGNED,
-    VIEW_STRIDE_BITS, heap_view_slot, set_view_heap_limit, set_view_title_limit,
-    view_heap_limit, view_title_limit,
+    VIEW_STRIDE_BITS, declares_layer_constants, heap_view_slot, set_view_heap_limit,
+    set_view_title_limit, view_heap_limit, view_title_limit,
 };
 pub use shader::{LOOP_REPORT_ENTRIES, loop_report_read, loop_report_slot};
 pub use meshexact::{MeshExact, mesh_exact, mesh_exact_setting, summary as mesh_exact_summary};
@@ -277,6 +277,7 @@ pub mod key {
     /// [`EffectiveSettings::kills`]).
     pub const LATER_SWITCHES: &[&str] = &[
         "LARP_AMD_FAST_FP",
+        "LARP_CHROMATIC_ABERRATION",
         "LARP_CUBE_ARRAYS",
         "LARP_HAIR_SHADOWS",
         "LARP_HOST_FLOAT",
@@ -1023,6 +1024,27 @@ pub fn link_pixel(original: &[u8], quad: bool, lean: bool) -> Result<HostShader,
         let emit = || if quad { translate_quad_masked(original) } else { translate(original) };
         if lean { with_promote_cbvs_disabled(emit) } else { emit() }
     })
+}
+
+/// The translation of a mesh or pixel program whose 16-bit values go from one to the other two to a dword, as they do on the console: the host
+/// keeps room for every column a mesh program hands on, and with fewer it holds more of its groups at a time. A pair needs both so.
+/// `None`: no value between the two stages has 16 bits.
+pub fn translate_packed(original: &[u8], quad: bool, lean: bool) -> Result<Option<HostShader>, ShaderError> {
+    let c = Container::parse(original)?;
+    let halves = |name: FourCC| -> Result<bool, ShaderError> {
+        Ok(match c.part(name) {
+            Some(part) => signature(part.data)?.iter().any(|e| e.half && e.kind == 0 && e.comp == 9),
+            None => false,
+        })
+    };
+    if !(halves(FourCC::ISG1)? || halves(FourCC::OSG1)?) {
+        return Ok(None);
+    }
+    lower::with_packed_halves(|| {
+        let emit = || if quad { translate_quad_masked(original) } else { translate(original) };
+        if lean { with_promote_cbvs_disabled(emit) } else { emit() }
+    })
+    .map(Some)
 }
 
 /// Oversized mesh stages cache a depth-only form. A color pipeline must
@@ -2285,7 +2307,9 @@ fn emit_program(
     // served from LDS snapshots. Every other program is lowered as before.
     let mut l = lower::with_idle_lds_reads(by_hash::idle_lds_reads(c), || {
         lower::with_idle_raw_loads(by_hash::idle_raw_loads(c), || {
-            lower::with_snapshot_lane_reads(by_hash::snapshot_lane_reads(c), || lower::lower(&parts))
+            lower::with_snapshot_lane_reads(by_hash::snapshot_lane_reads(c), || {
+                lower::with_first_bits_of_nothing(by_hash::first_bits_of_nothing(c), || lower::lower(&parts))
+            })
         })
     })?;
     f16native::attempt(&l.dxil, std::mem::take(&mut l.f16_sites));

@@ -1,7 +1,6 @@
 use std::{
     env, fs,
     path::{Path, PathBuf},
-    time::{SystemTime, UNIX_EPOCH},
 };
 
 use anyhow::{Context, Result, bail, ensure};
@@ -323,7 +322,26 @@ fn copy_tree_clean(from: &Path, to: &Path) -> Result<u64> {
     Ok(copied)
 }
 
+/// The PC's own date and time as a folder's name can hold them, for the backups made before an import: `2026-12-31_23-05-09`.
 fn timestamp_slug() -> String {
+    #[cfg(windows)]
+    {
+        // SAFETY: GetLocalTime returns the current local time by copy.
+        let t = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };
+        local_slug([t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond])
+    }
+    #[cfg(not(windows))]
+    utc_slug()
+}
+
+#[cfg(windows)]
+fn local_slug([year, month, day, hour, minute, second]: [u16; 6]) -> String {
+    format!("{year:04}-{month:02}-{day:02}_{hour:02}-{minute:02}-{second:02}")
+}
+
+#[cfg(not(windows))]
+fn utc_slug() -> String {
+    use std::time::{SystemTime, UNIX_EPOCH};
     let secs = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
@@ -344,7 +362,7 @@ fn timestamp_slug() -> String {
     let d = doy - (153 * mp + 2) / 5 + 1;
     let m = if mp < 10 { mp + 3 } else { mp - 9 };
     let y = if m <= 2 { y + 1 } else { y };
-    format!("{y:04}{m:02}{d:02}-{hh:02}{mm:02}{ss:02}")
+    format!("{y:04}-{m:02}-{d:02}_{hh:02}-{mm:02}-{ss:02}")
 }
 
 /// The active bindings may live in the game folder, while an import always
@@ -539,10 +557,13 @@ pub fn import_from_vk(
         let mut launch = vcfg.launch;
         // (VK's file knows none of these: what Tequila had stays.)
         launch.engine = current_config.launch.engine.clone();
+        launch.left_classic = current_config.launch.left_classic;
+        launch.journal = current_config.launch.journal.clone();
         launch.fg_camera = current_config.launch.fg_camera.clone();
         launch.frame_cap = current_config.launch.frame_cap.clone();
         launch.debug_vars = current_config.launch.debug_vars.clone();
         launch.allow_dev_updates = current_config.launch.allow_dev_updates;
+        launch.dev_updates_reviewed = current_config.launch.dev_updates_reviewed;
         // (Nor this mark, without which the next start moves the imported Series S to Series X.)
         launch.console_reviewed = true;
         launch.subrender_workers = launch.subrender_workers.clamp(5, 8);
@@ -807,36 +828,6 @@ fn is_compatible_native_pipelines(src_cache: &Path, dst_install: Option<&Path>) 
     Some((bin_len.saturating_add(list_len), pc_dir))
 }
 
-// Classic uses 32-byte content keys split into a two-digit bucket and a
-// 62-digit file. The runtime validates the key, translator identity and digest.
-// `open`: also look into each one. A cache holds hundreds of thousands, and to
-// open them takes minutes, so what is only shown goes by names and sizes.
-fn compatible_classic_shaders(src_cache: &Path, open: bool) -> (Vec<PathBuf>, u64) {
-    let mut files = Vec::new();
-    let mut bytes = 0u64;
-    let hex = |entry: &fs::DirEntry, n| {
-        let name = entry.file_name();
-        name.to_str().is_some_and(|s| s.len() == n && s.bytes().all(|b| b.is_ascii_hexdigit()))
-    };
-    let Ok(buckets) = fs::read_dir(src_cache.join("shaders")) else { return (files, bytes) };
-    for bucket in buckets.flatten() {
-        if !hex(&bucket, 2) || !bucket.file_type().is_ok_and(|t| t.is_dir()) {
-            continue;
-        }
-        let Ok(entries) = fs::read_dir(bucket.path()) else { continue };
-        for entry in entries.flatten() {
-            if hex(&entry, 62) && entry.file_type().is_ok_and(|t| t.is_file())
-                && let Ok(meta) = entry.metadata()
-                && meta.len() > 44 && (!open || read_exact_head::<4>(&entry.path()).as_ref() == Some(b"VSH5"))
-            {
-                bytes += meta.len();
-                files.push(PathBuf::from(bucket.file_name()).join(entry.file_name()));
-            }
-        }
-    }
-    (files, bytes)
-}
-
 fn resolve_tequila_cache_dir(input: &Path, teq_cfg: Option<&Config>) -> PathBuf {
     if let Some(cfg) = teq_cfg
         && !cfg.paths.cache_dir.as_os_str().is_empty()
@@ -894,12 +885,6 @@ fn inspect_compatible_shaders(
             files += 2;
             bytes = bytes.saturating_add(pso_bytes);
             parts.push(format!("Native pipelines ({})", format_bytes_short(pso_bytes)));
-        }
-        let (classic, sh_bytes) = compatible_classic_shaders(src_cache, false);
-        if !classic.is_empty() {
-            files += classic.len();
-            bytes = bytes.saturating_add(sh_bytes);
-            parts.push(format!("Classic shaders ({})", format_bytes_short(sh_bytes)));
         }
     }
     (files, bytes, parts.join(" · "))
@@ -1389,8 +1374,12 @@ pub fn import_from_tequila(
             current_config.paths.data_dir = teq_data_dir.clone();
         }
         let mut launch = tcfg.launch;
+        launch.left_classic = current_config.launch.left_classic || launch.engine == crate::config::ENGINE_CLASSIC;
+        launch.engine = crate::config::ENGINE_NATIVE.into();
+        launch.journal = current_config.launch.journal.clone();
         // Where this install's updates come from is its own choice, and so is what is being tried here.
         launch.allow_dev_updates = current_config.launch.allow_dev_updates;
+        launch.dev_updates_reviewed = current_config.launch.dev_updates_reviewed;
         launch.debug_vars = current_config.launch.debug_vars.clone();
         if launch.subrender_workers != 0 {
             launch.subrender_workers = launch.subrender_workers.clamp(5, 8);
@@ -1404,7 +1393,7 @@ pub fn import_from_tequila(
         imported_sections.push("Game paths & launch options".to_owned());
     }
 
-    // 6. Compatible compiled shaders (Native pack, Native pipelines, Classic shader cache)
+    // 6. Compatible compiled shaders (Native pack and pipelines)
     if options.shaders {
         let mut shader_copied = 0u64;
         if !same_install_dir
@@ -1413,21 +1402,10 @@ pub fn import_from_tequila(
         {
             shader_copied += copy_shader_files(&pack_files, &dst_install_dir.join("native"))?.0;
         }
-        if !same_cache_dir && src_cache_dir.is_dir() {
-            if let Some((_, pc_dir)) = is_compatible_native_pipelines(&src_cache_dir, Some(&dst_install_dir)) {
-                shader_copied += copy_shader_files(&pipeline_pair(&pc_dir), &crate::native::pipelines(&dst_cache_dir))?.0;
-            }
-            // Content-addressed Classic entries can be merged without replacing
-            // anything already cached here. Never copy temp files or markers.
-            let shaders = dst_cache_dir.join("shaders");
-            for entry in compatible_classic_shaders(&src_cache_dir, true).0 {
-                let src = src_cache_dir.join("shaders").join(&entry);
-                let dst = shaders.join(&entry);
-                if !dst.try_exists()? {
-                    staged_file(&src, &dst)?.persist_noclobber(&dst)?;
-                    shader_copied += 1;
-                }
-            }
+        if !same_cache_dir && src_cache_dir.is_dir()
+            && let Some((_, pc_dir)) = is_compatible_native_pipelines(&src_cache_dir, Some(&dst_install_dir))
+        {
+            shader_copied += copy_shader_files(&pipeline_pair(&pc_dir), &crate::native::pipelines(&dst_cache_dir))?.0;
         }
         if shader_copied > 0 {
             files_copied += shader_copied;
@@ -1490,6 +1468,7 @@ mod tests {
                 larp_exe: tmp.path().join("vodka.exe"),
                 data_dir: vk_data.clone(),
                 cache_dir: vk_cache.clone(),
+                fast_stream_dir: PathBuf::new(),
                 bindings: vk_root.join("bindings.ini"),
                 shader_replace: tmp.path().join("vk-shaders"),
             },
@@ -1525,6 +1504,7 @@ mod tests {
                 larp_exe: teq_exe.clone(),
                 data_dir: teq_data.clone(),
                 cache_dir: teq_base.join("cache"),
+                fast_stream_dir: PathBuf::new(),
                 bindings: PathBuf::new(),
                 shader_replace: teq_shaders.clone(),
             },
@@ -1792,6 +1772,7 @@ mod tests {
                 larp_exe: old_teq.join("tequila.exe"),
                 data_dir: old_data.clone(),
                 cache_dir: old_teq.join("cache"),
+                fast_stream_dir: PathBuf::new(),
                 bindings: old_teq.join("bindings.ini"),
                 shader_replace: old_teq.join("shader-replace"),
             },
@@ -1827,6 +1808,7 @@ mod tests {
                 larp_exe: new_teq.join("tequila.exe"),
                 data_dir: new_data.clone(),
                 cache_dir: new_teq.join("cache"),
+                fast_stream_dir: PathBuf::new(),
                 bindings: active_bindings.clone(),
                 shader_replace: new_teq.join("shader-replace"),
             },
@@ -1945,7 +1927,7 @@ mod tests {
     }
 
     #[test]
-    fn tequila_import_preserves_auto_workers_and_merges_only_classic_cache_entries() {
+    fn tequila_import_preserves_auto_workers_and_ignores_classic_cache_entries() {
         let tmp = tempfile::tempdir().unwrap();
         let old = tmp.path().join("old");
         let new = tmp.path().join("new");
@@ -1954,7 +1936,8 @@ mod tests {
         fs::create_dir_all(new.join("cache/shaders/aa")).unwrap();
         let mut source = Config::default();
         source.paths.cache_dir = old.join("cache");
-        source.save(&old).unwrap();
+        source.launch.engine = crate::config::ENGINE_CLASSIC.to_owned();
+        fs::write(old.join("launcher-config.json"), serde_json::to_vec(&source).unwrap()).unwrap();
         let key = "b".repeat(62);
         let mut bytes = b"VSH5".to_vec();
         bytes.extend([1u8; 100]);
@@ -1966,11 +1949,13 @@ mod tests {
         fs::write(target.join("c".repeat(62)), b"keep").unwrap();
         let options = TequilaImportOptions { launcher_options: true, shaders: true, ..Default::default() };
         let report = import_from_tequila(&new, Some(&new), Config::default(), &old, &options).unwrap();
-        assert_eq!(report.files_copied, 1);
+        assert_eq!(report.files_copied, 0);
         assert_eq!(report.config.launch.subrender_workers, 0);
-        assert_eq!(fs::read(target.join(&key)).unwrap(), bytes);
+        assert_eq!(report.config.launch.engine, crate::config::ENGINE_NATIVE);
+        assert!(report.config.launch.left_classic);
+        assert!(!target.join(&key).exists());
         assert_eq!(fs::read(target.join("c".repeat(62))).unwrap(), b"keep");
-        assert_eq!(fs::read_dir(target).unwrap().count(), 2);
+        assert_eq!(fs::read_dir(target).unwrap().count(), 1);
         assert!(import_from_tequila(&new, Some(&new), report.config, &new, &options).is_err());
     }
 
@@ -2027,6 +2012,14 @@ mod tests {
     }
 
     #[cfg(windows)]
+    #[test]
+    fn a_backup_is_named_by_the_local_date_and_time() {
+        assert_eq!(local_slug([2026, 12, 31, 23, 5, 9]), "2026-12-31_23-05-09");
+        assert_eq!(local_slug([2027, 1, 1, 0, 0, 0]), "2027-01-01_00-00-00");
+        let now = timestamp_slug();
+        assert!(now.len() == 19 && now.bytes().all(|b| b.is_ascii_digit() || matches!(b, b'-' | b'_')), "{now}");
+    }
+
     #[test]
     fn imports_and_backups_refuse_linked_roots() {
         let tmp = tempfile::tempdir().unwrap();
